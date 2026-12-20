@@ -98,7 +98,7 @@ pub async fn listen(state: Shared) -> String {
 }
 
 /// One connection of the bot.
-async fn talk(mut socket: WebSocket, state: Shared) {
+async fn talk(mut socket: WebSocket, shared: Shared) {
     let (send, mut events) = mpsc::unbounded_channel::<Value>();
     let hello = json!({ "op": 10, "d": { "heartbeat_interval": 40_000 } });
     send.send(hello).unwrap();
@@ -123,9 +123,11 @@ async fn talk(mut socket: WebSocket, state: Shared) {
                         let _ = send.send(json!({ "op": 11 }));
                     }
                     2 => {
-                        let mut state = state.lock().unwrap();
+                        let mut state = shared.lock().unwrap();
                         state.gateway = Some(send.clone());
-                        welcome(&state);
+                        log_in(&state);
+                        drop(state);
+                        tokio::spawn(send_server(shared.clone()));
                     }
                     _ => {}
                 }
@@ -134,7 +136,7 @@ async fn talk(mut socket: WebSocket, state: Shared) {
     }
 }
 
-fn welcome(state: &State) {
+fn log_in(state: &State) {
     state.emit(
         "READY",
         json!({
@@ -147,6 +149,13 @@ fn welcome(state: &State) {
             "application": { "id": BOT.to_string(), "flags": 0 },
         }),
     );
+}
+
+/// Sends the server's details. Discord does this a while after the bot is logged in.
+async fn send_server(state: Shared) {
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let mut state = state.lock().unwrap();
+    state.has_server = true;
     let (threads, channels): (Vec<&Value>, Vec<&Value>) = state
         .channels
         .values()

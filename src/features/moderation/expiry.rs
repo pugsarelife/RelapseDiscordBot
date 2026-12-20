@@ -8,7 +8,7 @@ use super::bans::BAN;
 use super::enforce::{Order, is_not_found};
 use super::restrict::{Restriction, release};
 use crate::db::Punishment;
-use crate::{Data, Error, duration};
+use crate::{Data, Error, duration, wait_for_server};
 
 const CHECK_EVERY: Duration = Duration::from_secs(15);
 /// How long to wait before trying again when a punishment couldn't be ended.
@@ -21,6 +21,7 @@ pub async fn run(ctx: serenity::Context, data: Data) {
     let mut timer = tokio::time::interval(CHECK_EVERY);
     loop {
         timer.tick().await;
+        wait_for_server(&ctx, &data).await;
         let due = match data.db.due(duration::now()).await {
             Ok(due) => due,
             Err(err) => {

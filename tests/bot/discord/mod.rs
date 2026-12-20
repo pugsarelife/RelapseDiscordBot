@@ -80,6 +80,8 @@ struct State {
     renames: HashMap<u64, u64>,
     dms_off: Vec<u64>,
     gateway: Option<UnboundedSender<Value>>,
+    /// Whether the bot was sent the server's details.
+    has_server: bool,
     problems: Vec<String>,
 }
 
@@ -264,6 +266,7 @@ impl Discord {
             let mut state = self.state();
             state.commands.clear();
             state.gateway = None;
+            state.has_server = false;
         }
         self.bot = launch(&self.url, &self.folder);
         self.wait_for_bot().await;
@@ -271,7 +274,7 @@ impl Discord {
 
     async fn wait_for_bot(&self) {
         self.until("the bot is online", |state| {
-            (!state.commands.is_empty()).then_some(())
+            (state.has_server && !state.commands.is_empty()).then_some(())
         })
         .await;
     }

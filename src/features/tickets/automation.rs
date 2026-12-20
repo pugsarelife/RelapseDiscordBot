@@ -11,7 +11,7 @@ use super::open::is_open_now;
 use super::schema::Kind;
 use super::store::{Item, Ticket};
 use super::vars::secs;
-use crate::{Data, Error, duration};
+use crate::{Data, Error, duration, wait_for_server};
 
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 const RETRY_AFTER_SECS: i64 = 60;
@@ -60,6 +60,7 @@ pub async fn run(ctx: serenity::Context, data: Data) {
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         timer.tick().await;
+        wait_for_server(&ctx, &data).await;
         if let Err(err) = check_all(&ctx, &data).await {
             error!(?err, "failed to check ticket timers");
         }

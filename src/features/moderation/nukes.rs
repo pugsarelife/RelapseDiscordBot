@@ -11,7 +11,7 @@ use crate::modlog::{self, BLUE, RED};
 use crate::notice::notice;
 use crate::ranks::admin;
 use crate::settings::{JAIL_CHANNEL, LOCKDOWN_IGNORED, MOD_LOG, join_ids};
-use crate::{Context, Data, Error, duration};
+use crate::{Context, Data, Error, duration, wait_for_server};
 
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 const RETRY_AFTER_SECS: i64 = 60 * 60;
@@ -228,6 +228,7 @@ pub async fn run(ctx: serenity::Context, data: Data) {
     let mut timer = tokio::time::interval(CHECK_EVERY);
     loop {
         timer.tick().await;
+        wait_for_server(&ctx, &data).await;
         let nukes = match data.db.nukes().await {
             Ok(nukes) => nukes,
             Err(err) => {

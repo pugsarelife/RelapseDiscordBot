@@ -10,6 +10,7 @@ mod renames;
 mod settings;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use poise::serenity_prelude as serenity;
@@ -117,6 +118,14 @@ async fn main() -> anyhow::Result<()> {
         .start()
         .await
         .context("client stopped")
+}
+
+/// Waits until Discord has sent the server's details. They arrive after the bot starts and
+/// are missing during an outage, and timers can't check roles without them.
+async fn wait_for_server(ctx: &serenity::Context, data: &Data) {
+    while ctx.cache.guild(data.guild_id).is_none() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 async fn on_error(err: poise::FrameworkError<'_, Data, Error>) {
