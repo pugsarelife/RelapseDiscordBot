@@ -1,6 +1,7 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
+use serenity::futures::StreamExt;
 use serenity::{
     ComponentInteractionDataKind as Kind, CreateActionRow, CreateButton, CreateSelectMenu,
     CreateSelectMenuKind as Menu,
@@ -33,20 +34,23 @@ pub async fn setup(_: Context<'_>) -> Result<(), Error> {
 /// Choose the mod log, staff roles and jail
 #[poise::command(slash_command, guild_only, ephemeral, check = "admin")]
 async fn server(ctx: Context<'_>) -> Result<(), Error> {
-    let closes_at = Instant::now() + PANEL_LIFETIME;
     let (embed, rows) = panel(&ctx.data().db.settings().await?);
     let reply = ctx
         .send(poise::CreateReply::default().embed(embed).components(rows))
         .await?;
     let message = reply.message().await?.id;
 
-    while let Some(press) = serenity::ComponentInteractionCollector::new(ctx)
+    // A stream keeps the presses that arrive while an earlier one is being saved.
+    let mut presses = serenity::ComponentInteractionCollector::new(ctx)
         .message_id(message)
         .author_id(ctx.author().id)
-        .timeout(closes_at.saturating_duration_since(Instant::now()))
-        .await
-    {
-        press.defer(ctx).await?;
+        .timeout(PANEL_LIFETIME)
+        .stream();
+    while let Some(press) = presses.next().await {
+        if press.defer(ctx).await.is_err() {
+            // It waited too long, so Discord already told the admin that it failed.
+            continue;
+        }
         match apply(ctx, &press).await {
             Ok(None) => {}
             Ok(Some(text)) => followup(ctx, &press, text).await?,

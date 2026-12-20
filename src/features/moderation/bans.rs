@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
+use serenity::futures::StreamExt;
 use tracing::warn;
 
 use super::action::{Action, NO_REASON};
@@ -166,11 +167,11 @@ pub async fn unbanall(ctx: Context<'_>) -> Result<(), Error> {
         )
         .await?;
     let message = progress.message().await?.id;
-    let stopped = serenity::ComponentInteractionCollector::new(ctx)
+    // A stream listens right away, so a press isn't missed while the first bans load.
+    let mut stop = serenity::ComponentInteractionCollector::new(ctx)
         .message_id(message)
         .timeout(Duration::from_secs(60 * 60))
-        .next();
-    tokio::pin!(stopped);
+        .stream();
 
     let (mut count, mut failed, mut after) = (0, 0, None);
     'pages: loop {
@@ -187,7 +188,7 @@ pub async fn unbanall(ctx: Context<'_>) -> Result<(), Error> {
             }
             tokio::select! {
                 biased;
-                Some(press) = &mut stopped => {
+                Some(press) = stop.next() => {
                     press.defer(ctx).await?;
                     break 'pages;
                 }
