@@ -1,8 +1,14 @@
 mod general;
+mod moderation;
+mod setup;
+
+pub use moderation::on_channel_create;
 
 use crate::{Data, Error};
 
 /// Every command the bot registers. Add new features here.
 pub fn commands() -> Vec<poise::Command<Data, Error>> {
-    vec![general::ping()]
+    let mut commands = vec![general::ping(), setup::setup()];
+    commands.extend(moderation::commands());
+    commands
 }
