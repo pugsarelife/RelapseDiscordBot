@@ -1,0 +1,15 @@
+/target
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Local data
+*.db
+*.db-*
+
+# Editors and tools
+.idea/
+.vscode/
+.claude/

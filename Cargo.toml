@@ -1,0 +1,23 @@
+[package]
+name = "relapse-bot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Official management bot for the Relapse Discord server"
+repository = "https://github.com/pugsarelife/RelapseDiscordBot"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+dotenvy = "0.15.7"
+poise = "0.7.1"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+strip = true
