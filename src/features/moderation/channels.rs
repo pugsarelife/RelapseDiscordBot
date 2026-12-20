@@ -319,6 +319,9 @@ async fn start(
     let mut ignored = settings.channels(LOCKDOWN_IGNORED);
     // Jailed members need to be able to reach staff.
     ignored.extend(settings.channel(JAIL_CHANNEL));
+    // Tickets have their own permissions, and are how members reach staff in a lockdown.
+    let tickets = data.db.live_tickets().await?;
+    ignored.extend(tickets.iter().filter_map(|ticket| ticket.channel()));
 
     let (mut locked, mut failed) = (0, 0);
     for channel in data.guild_id.channels(ctx).await?.values() {

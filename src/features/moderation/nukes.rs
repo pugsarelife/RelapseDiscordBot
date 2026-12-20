@@ -6,6 +6,7 @@ use tracing::{error, warn};
 
 use crate::confirm::confirm;
 use crate::db::ScheduledNuke;
+use crate::features::tickets;
 use crate::modlog::{self, BLUE, RED};
 use crate::notice::notice;
 use crate::ranks::admin;
@@ -21,6 +22,11 @@ async fn check(data: &Data, channel: ChannelId) -> Result<(), Error> {
     let settings = data.db.settings().await?;
     if [settings.channel(MOD_LOG), settings.channel(JAIL_CHANNEL)].contains(&Some(channel)) {
         return Err(notice("The mod log and jail channels can't be nuked."));
+    }
+    if tickets::is_ticket(data, channel).await? {
+        return Err(notice(
+            "Tickets can't be nuked. Use `/tickets delete` instead.",
+        ));
     }
     if data.db.lock(channel).await?.is_some() {
         return Err(notice("Unlock this channel first."));
@@ -61,6 +67,10 @@ async fn replace(
         data.db.set(LOCKDOWN_IGNORED, &join_ids(&ignored)).await?;
     }
     data.db.move_nuke(old.id, new.id).await?;
+    // The nuke is done, so a panel that can't be posted again only gets logged.
+    if let Err(err) = tickets::on_channel_replaced(ctx, data, old.id, new.id).await {
+        warn!(?err, "failed to move ticket panels to a new channel");
+    }
     Ok(new)
 }
 

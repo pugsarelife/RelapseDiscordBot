@@ -13,6 +13,7 @@ mod tools;
 use poise::serenity_prelude::{Context, FullEvent, GuildId};
 
 pub use action::{Action, Placeholders, Target};
+pub use enforce::is_not_found;
 pub use expiry::run as end_expired_punishments;
 pub use nukes::run as run_scheduled_nukes;
 pub use restrict::{Restriction, prepare};

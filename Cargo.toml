@@ -9,8 +9,12 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 dotenvy = "0.15.7"
+jiff = "1.1.1"
 poise = "0.7.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sqlx = { version = "0.9.1", default-features = false, features = ["derive", "macros", "migrate", "runtime-tokio", "sqlite"] }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.45"

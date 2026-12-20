@@ -28,6 +28,7 @@ struct Shared {
     punishing: tokio::sync::Mutex<()>,
     snipes: features::Snipes,
     renames: renames::Renames,
+    tickets: features::TicketState,
 }
 
 /// State shared by every command and event.
@@ -82,9 +83,11 @@ async fn main() -> anyhow::Result<()> {
                     punishing: tokio::sync::Mutex::new(()),
                     snipes: features::Snipes::default(),
                     renames: renames::Renames::default(),
+                    tickets: features::TicketState::default(),
                 });
                 tokio::spawn(features::end_expired_punishments(ctx.clone(), data.clone()));
                 tokio::spawn(features::run_scheduled_nukes(ctx.clone(), data.clone()));
+                tokio::spawn(features::run_ticket_timers(ctx.clone(), data.clone()));
                 Ok(data)
             })
         })
@@ -111,8 +114,6 @@ async fn main() -> anyhow::Result<()> {
         .context("client stopped")
 }
 
-/// Shows notices and missing permissions to the user. Everything else is logged in
-/// full, and the user sees only a generic message.
 async fn on_error(err: poise::FrameworkError<'_, Data, Error>) {
     let (error, ctx) = match err {
         poise::FrameworkError::Command { error, ctx, .. }
@@ -129,19 +130,25 @@ async fn on_error(err: poise::FrameworkError<'_, Data, Error>) {
         }
     };
 
-    let text = if let Some(Notice(text)) = error.downcast_ref() {
-        text.as_str()
-    } else {
-        error!(command = %ctx.command().qualified_name, ?error, "command failed");
-        if is_missing_permission(&error) {
-            "Discord didn't let me do that. Check my permissions and that my role is high enough."
-        } else {
-            "Something went wrong. Please try again."
-        }
-    };
+    let text = describe(&error, &ctx.command().qualified_name);
     let reply = poise::CreateReply::default().content(text).ephemeral(true);
     if let Err(err) = ctx.send(reply).await {
         error!(?err, "failed to send error reply");
+    }
+}
+
+/// What to tell the user. Notices and missing permissions are shown. Everything else is
+/// logged in full, and the user sees only a generic message.
+fn describe(error: &Error, source: &str) -> String {
+    if let Some(Notice(text)) = error.downcast_ref() {
+        return text.clone();
+    }
+    error!(source, ?error, "command failed");
+    if is_missing_permission(error) {
+        "Discord didn't let me do that. Check my permissions and that my role is high enough."
+            .to_owned()
+    } else {
+        "Something went wrong. Please try again.".to_owned()
     }
 }
 

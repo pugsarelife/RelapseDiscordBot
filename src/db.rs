@@ -75,6 +75,11 @@ pub struct Lock {
 }
 
 impl Db {
+    /// For features that keep their queries in their own module.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.0
+    }
+
     pub async fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -428,15 +433,17 @@ impl Db {
     }
 }
 
+/// A new empty database, for tests.
+#[cfg(test)]
+pub async fn memory() -> Db {
+    Db::connect(SqliteConnectOptions::new().in_memory(true))
+        .await
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn memory() -> Db {
-        Db::connect(SqliteConnectOptions::new().in_memory(true))
-            .await
-            .unwrap()
-    }
 
     #[tokio::test]
     async fn settings_are_replaced_not_duplicated() {
