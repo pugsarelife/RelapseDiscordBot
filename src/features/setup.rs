@@ -6,12 +6,12 @@ use serenity::{
     CreateSelectMenuKind as Menu,
 };
 
-use super::moderation::{Action, jail};
+use super::moderation::{Action, Restriction, Target, prepare};
 use crate::modlog::BLUE;
 use crate::notice::{Notice, notice};
 use crate::ranks::admin;
 use crate::settings::{
-    JAIL_CHANNEL, JAIL_ROLE, LOCKDOWN_ROLE, MOD_LOG, MODERATORS, SENIORS, Settings, join_roles,
+    JAIL_CELLS, JAIL_CHANNEL, LOCKDOWN_ROLE, MOD_LOG, MODERATORS, SENIORS, Settings, join_roles,
 };
 use crate::{ApplicationContext, Context, Error};
 
@@ -123,11 +123,14 @@ async fn apply(
             Ok(None)
         }
         Kind::Button => {
-            let failed = jail::prepare(ctx.serenity_context(), data).await?;
-            Ok(Some(match failed {
-                0 => "The jail is ready. Jailed members can only see the jail channel.".into(),
+            if key == JAIL_CELLS {
+                let on = data.db.settings().await?.is_on(JAIL_CELLS);
+                data.db.set(key, if on { "off" } else { "on" }).await?;
+            }
+            Ok(Some(match prepare(ctx.serenity_context(), data).await? {
+                0 => "Jail and mutes are ready.".into(),
                 n => format!(
-                    "The jail is set up, but I couldn't hide {n} channel(s) from jailed members. Give me access to them and press the button again."
+                    "Jail and mutes are set up, but I couldn't change the permissions of {n} channel(s). Give me access to them and press the button again."
                 ),
             }))
         }
@@ -164,12 +167,12 @@ fn panel(settings: &Settings) -> (serenity::CreateEmbed, Vec<CreateActionRow>) {
             true,
         )
         .field(
-            "Moderators: warn, timeout, jail, purge, lock",
+            "Moderators: warn, time out, mute, jail, purge, lock",
             mentions(MODERATORS),
             false,
         )
         .field(
-            "Senior staff: also kick, ban, delete cases",
+            "Senior staff: also kick, ban, lock down, delete cases",
             mentions(SENIORS),
             false,
         );
@@ -189,9 +192,17 @@ fn panel(settings: &Settings) -> (serenity::CreateEmbed, Vec<CreateActionRow>) {
         channel_types: Some(vec![serenity::ChannelType::Text]),
         default_channels: Some(settings.channel(MOD_LOG).into_iter().collect()),
     };
-    let jail_label = match settings.role(JAIL_ROLE) {
-        Some(_) => "Repair jail",
-        None => "Set up jail",
+    let is_ready = settings.role(Restriction::Jail.role_key()).is_some()
+        && settings.role(Restriction::Mute.role_key()).is_some();
+    let prepare_label = if is_ready {
+        "Repair jail and mutes"
+    } else {
+        "Set up jail and mutes"
+    };
+    let cells_label = if settings.is_on(JAIL_CELLS) {
+        "Private jail cells: on"
+    } else {
+        "Private jail cells: off"
     };
     let rows = vec![
         CreateActionRow::SelectMenu(
@@ -203,8 +214,11 @@ fn panel(settings: &Settings) -> (serenity::CreateEmbed, Vec<CreateActionRow>) {
         role_menu(SENIORS, "Senior staff roles", 10),
         role_menu(LOCKDOWN_ROLE, "Lockdown role (empty for @everyone)", 1),
         CreateActionRow::Buttons(vec![
-            CreateButton::new(JAIL_ROLE)
-                .label(jail_label)
+            CreateButton::new("prepare")
+                .label(prepare_label)
+                .style(serenity::ButtonStyle::Secondary),
+            CreateButton::new(JAIL_CELLS)
+                .label(cells_label)
                 .style(serenity::ButtonStyle::Secondary),
         ]),
     ];
@@ -212,63 +226,46 @@ fn panel(settings: &Settings) -> (serenity::CreateEmbed, Vec<CreateActionRow>) {
 }
 
 #[derive(Debug, poise::Modal)]
-#[name = "DM messages (leave empty to send none)"]
+#[name = "Messages (leave empty to send none)"]
 struct Messages {
-    #[name = "Warn: {server} {reason}"]
+    #[name = "Direct message"]
+    #[placeholder = "{user} {server} {reason} {duration} {moderator}"]
     #[paragraph]
     #[max_length = 1000]
-    warn: Option<String>,
-    #[name = "Timeout: {server} {reason} {duration}"]
+    dm: Option<String>,
+    #[name = "Message in the channel"]
+    #[placeholder = "{user} {server} {reason} {duration} {moderator}"]
     #[paragraph]
     #[max_length = 1000]
-    timeout: Option<String>,
-    #[name = "Jail: {server} {reason}"]
-    #[paragraph]
-    #[max_length = 1000]
-    jail: Option<String>,
-    #[name = "Kick: {server} {reason}"]
-    #[paragraph]
-    #[max_length = 1000]
-    kick: Option<String>,
-    #[name = "Ban: {server} {reason}"]
-    #[paragraph]
-    #[max_length = 1000]
-    ban: Option<String>,
+    channel: Option<String>,
 }
 
-/// Edit the messages members are sent when they're punished
+/// Edit what is sent when a member is punished
 #[poise::command(slash_command, guild_only, check = "admin")]
-async fn messages(ctx: ApplicationContext<'_>) -> Result<(), Error> {
+async fn messages(
+    ctx: ApplicationContext<'_>,
+    #[description = "Which punishment"] punishment: Action,
+) -> Result<(), Error> {
+    if punishment == Action::Note {
+        return Err(notice("Notes are never sent to anyone."));
+    }
     let db = &ctx.data().db;
     let settings = db.settings().await?;
-    let current = |action: Action| action.dm_template(&settings).map(str::to_owned);
+    let current = |target| punishment.template(target, &settings).map(str::to_owned);
     let defaults = Messages {
-        warn: current(Action::Warn),
-        timeout: current(Action::Timeout),
-        jail: current(Action::Jail),
-        kick: current(Action::Kick),
-        ban: current(Action::Ban),
+        dm: current(Target::Dm),
+        channel: current(Target::Channel),
     };
     let timeout = Some(Duration::from_secs(30 * 60));
     let Some(new) = poise::execute_modal(ctx, Some(defaults), timeout).await? else {
         return Ok(());
     };
-    for (action, text) in [
-        (Action::Warn, new.warn),
-        (Action::Timeout, new.timeout),
-        (Action::Jail, new.jail),
-        (Action::Kick, new.kick),
-        (Action::Ban, new.ban),
-    ] {
-        if let Some(key) = action.dm_key() {
-            db.set(key, text.unwrap_or_default().trim()).await?;
-        }
+    for (target, text) in [(Target::Dm, new.dm), (Target::Channel, new.channel)] {
+        let key = punishment.message_key(target);
+        db.set(&key, text.unwrap_or_default().trim()).await?;
     }
-    ctx.send(
-        poise::CreateReply::default()
-            .content("DM messages saved.")
-            .ephemeral(true),
-    )
-    .await?;
+    let saved = format!("Messages for {} saved.", punishment.title().to_lowercase());
+    let reply = poise::CreateReply::default().content(saved).ephemeral(true);
+    ctx.send(reply).await?;
     Ok(())
 }

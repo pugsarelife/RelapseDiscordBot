@@ -6,8 +6,9 @@ pub const MOD_LOG: &str = "mod_log_channel";
 pub const MODERATORS: &str = "moderator_roles";
 pub const SENIORS: &str = "senior_roles";
 pub const LOCKDOWN_ROLE: &str = "lockdown_role";
-pub const JAIL_ROLE: &str = "jail_role";
 pub const JAIL_CHANNEL: &str = "jail_channel";
+pub const JAIL_CELLS: &str = "jail_cells";
+pub const LOCKDOWN_IGNORED: &str = "lockdown_ignored";
 
 /// Everything chosen through `/setup`.
 #[derive(Default)]
@@ -30,8 +31,16 @@ impl Settings {
         self.roles(key).first().copied()
     }
 
+    pub fn channels(&self, key: &str) -> Vec<ChannelId> {
+        self.text(key).map(parse_ids).unwrap_or_default()
+    }
+
     pub fn channel(&self, key: &str) -> Option<ChannelId> {
-        self.text(key).map(parse_ids)?.first().copied()
+        self.channels(key).first().copied()
+    }
+
+    pub fn is_on(&self, key: &str) -> bool {
+        self.text(key) == Some("on")
     }
 }
 

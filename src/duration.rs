@@ -1,3 +1,8 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::Error;
+use crate::notice::notice;
+
 /// Parses text such as `10m`, `2h` or `1d 12h` into seconds.
 pub fn parse(text: &str) -> Option<u64> {
     let mut total: u64 = 0;
@@ -20,6 +25,27 @@ pub fn parse(text: &str) -> Option<u64> {
         digits.clear();
     }
     (digits.is_empty() && total > 0).then_some(total)
+}
+
+/// Longer than anyone needs, and short enough that end times can't overflow.
+const MAX_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+
+/// Parses a command's optional duration. Leaving it out means permanent.
+pub fn parse_option(text: Option<&str>) -> Result<Option<u64>, Error> {
+    let Some(text) = text else { return Ok(None) };
+    match parse(text) {
+        Some(secs) if secs <= MAX_SECS => Ok(Some(secs)),
+        _ => Err(notice(
+            "Use a duration like `10m`, `2h` or `1d12h`, up to 10 years.",
+        )),
+    }
+}
+
+/// The current time in Unix seconds.
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs() as i64)
 }
 
 /// Formats seconds as `1 day 12 hours`.
@@ -69,6 +95,14 @@ mod tests {
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn optional_durations_are_permanent_when_left_out_but_never_when_mistyped() {
+        assert_eq!(parse_option(None).unwrap(), None);
+        assert_eq!(parse_option(Some("7d")).unwrap(), Some(604_800));
+        assert!(parse_option(Some("7 days")).is_err());
+        assert!(parse_option(Some("99999w")).is_err());
     }
 
     #[test]

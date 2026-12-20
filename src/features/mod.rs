@@ -2,7 +2,7 @@ mod general;
 mod moderation;
 mod setup;
 
-pub use moderation::on_channel_create;
+pub use moderation::{Snipes, end_expired_punishments, on_event};
 
 use crate::{Data, Error};
 

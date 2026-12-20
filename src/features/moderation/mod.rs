@@ -1,28 +1,106 @@
 mod action;
+mod bans;
 mod cases;
 mod channels;
-pub mod jail;
+mod enforce;
+mod expiry;
 mod members;
+mod restrict;
+mod snipe;
 
-pub use action::Action;
-pub use jail::on_channel_create;
+use poise::serenity_prelude::{Context, FullEvent, GuildId};
+
+pub use action::{Action, Target};
+pub use expiry::run as end_expired_punishments;
+pub use restrict::{Restriction, prepare};
+pub use snipe::Snipes;
 
 use crate::{Data, Error};
 
 pub fn commands() -> Vec<poise::Command<Data, Error>> {
     vec![
         members::warn(),
+        members::note(),
         members::timeout(),
         members::untimeout(),
         members::kick(),
-        members::ban(),
-        members::unban(),
-        jail::jail(),
-        jail::unjail(),
+        members::stripstaff(),
+        members::nickname(),
+        members::drag(),
+        bans::ban(),
+        bans::unban(),
+        bans::unbanall(),
+        restrict::jail(),
+        restrict::unjail(),
+        restrict::mute(),
+        restrict::unmute(),
         channels::purge(),
         channels::lock(),
         channels::unlock(),
+        channels::lockdown(),
+        channels::hide(),
+        channels::unhide(),
+        channels::slowmode(),
+        channels::nuke(),
         cases::history(),
+        cases::punished(),
         cases::case(),
+        snipe::snipe(),
     ]
+}
+
+/// The server an event happened in, for the events handled below.
+fn server_of(event: &FullEvent) -> Option<GuildId> {
+    match event {
+        FullEvent::ChannelCreate { channel } => Some(channel.guild_id),
+        FullEvent::GuildMemberAddition { new_member } => Some(new_member.guild_id),
+        FullEvent::GuildMemberUpdate { event, .. } => Some(event.guild_id),
+        FullEvent::GuildBanRemoval { guild_id, .. } => Some(*guild_id),
+        FullEvent::MessageDelete { guild_id, .. } => *guild_id,
+        FullEvent::MessageUpdate { event, .. } => event.guild_id,
+        FullEvent::ReactionRemove { removed_reaction } => removed_reaction.guild_id,
+        _ => None,
+    }
+}
+
+pub async fn on_event(ctx: &Context, data: &Data, event: &FullEvent) -> Result<(), Error> {
+    // The bot may be in other servers, but it only manages this one.
+    if server_of(event) != Some(data.guild_id) {
+        return Ok(());
+    }
+    match event {
+        FullEvent::ChannelCreate { channel } => {
+            restrict::on_channel_create(ctx, data, channel).await
+        }
+        FullEvent::GuildMemberAddition { new_member } => {
+            restrict::on_member_join(ctx, data, new_member).await
+        }
+        FullEvent::GuildMemberUpdate { event, .. } => {
+            members::on_member_update(ctx, data, event).await
+        }
+        FullEvent::GuildBanRemoval { unbanned_user, .. } => {
+            bans::on_unban(ctx, data, unbanned_user).await
+        }
+        FullEvent::MessageDelete {
+            channel_id,
+            deleted_message_id,
+            ..
+        } => {
+            snipe::on_delete(ctx, data, *channel_id, *deleted_message_id);
+            Ok(())
+        }
+        FullEvent::MessageUpdate {
+            old_if_available: Some(old),
+            event,
+            ..
+        } => {
+            snipe::on_edit(data, old, event);
+            Ok(())
+        }
+        FullEvent::ReactionRemove { removed_reaction } => {
+            snipe::on_reaction_remove(data, removed_reaction);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }

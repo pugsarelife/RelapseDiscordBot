@@ -1,4 +1,5 @@
 mod config;
+mod confirm;
 mod db;
 mod duration;
 mod features;
@@ -6,6 +7,8 @@ mod modlog;
 mod notice;
 mod ranks;
 mod settings;
+
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use poise::serenity_prelude as serenity;
@@ -16,14 +19,17 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::notice::Notice;
 
-/// State shared by every command.
-struct Data {
+struct Shared {
     db: Db,
     guild_id: serenity::GuildId,
-    /// Held while jailing or changing the jail, so two staff members acting at
-    /// once can't overwrite the roles saved for a jailed member.
-    jail_lock: tokio::sync::Mutex<()>,
+    /// Held while changing a member's punishment roles, so two changes at once
+    /// can't overwrite the roles saved for a jailed member.
+    punishing: tokio::sync::Mutex<()>,
+    snipes: features::Snipes,
 }
+
+/// State shared by every command and event.
+type Data = Arc<Shared>;
 
 type Error = anyhow::Error;
 type Context<'a> = poise::Context<'a, Data, Error>;
@@ -55,15 +61,8 @@ async fn main() -> anyhow::Result<()> {
             on_error: |err| Box::pin(on_error(err)),
             event_handler: |framework, event| {
                 Box::pin(async move {
-                    if let serenity::FullEvent::ChannelCreate { channel } = event {
-                        features::on_channel_create(
-                            framework.serenity_context,
-                            framework.user_data().await,
-                            channel,
-                        )
-                        .await?;
-                    }
-                    Ok(())
+                    let data = framework.user_data().await;
+                    features::on_event(framework.serenity_context, data, event).await
                 })
             },
             allowed_mentions: Some(serenity::CreateAllowedMentions::new()),
@@ -75,16 +74,31 @@ async fn main() -> anyhow::Result<()> {
                     .await
                     .context("failed to register commands")?;
                 info!(user = %ready.user.name, "connected");
-                Ok(Data {
+                let data = Arc::new(Shared {
                     db,
                     guild_id,
-                    jail_lock: tokio::sync::Mutex::new(()),
-                })
+                    punishing: tokio::sync::Mutex::new(()),
+                    snipes: features::Snipes::default(),
+                });
+                tokio::spawn(features::end_expired_punishments(ctx.clone(), data.clone()));
+                Ok(data)
             })
         })
         .build();
 
-    serenity::ClientBuilder::new(&config.token, serenity::GatewayIntents::GUILDS)
+    let intents = serenity::GatewayIntents::GUILDS
+        | serenity::GatewayIntents::GUILD_MEMBERS
+        | serenity::GatewayIntents::GUILD_MODERATION
+        | serenity::GatewayIntents::GUILD_VOICE_STATES
+        | serenity::GatewayIntents::GUILD_MESSAGES
+        | serenity::GatewayIntents::GUILD_MESSAGE_REACTIONS
+        | serenity::GatewayIntents::MESSAGE_CONTENT;
+    let mut cache = poise::serenity_prelude::cache::Settings::default();
+    // Needed by /snipe, since Discord doesn't say what a deleted message said.
+    cache.max_messages = 200;
+
+    serenity::ClientBuilder::new(&config.token, intents)
+        .cache_settings(cache)
         .framework(framework)
         .await
         .context("failed to create client")?

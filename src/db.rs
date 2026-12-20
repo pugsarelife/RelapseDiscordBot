@@ -17,6 +17,8 @@ pub struct Case {
     pub reason: String,
     pub duration_secs: Option<i64>,
     pub created_at: i64,
+    /// A link to the file, which is kept in the mod log.
+    pub proof: Option<String>,
 }
 
 impl Case {
@@ -26,6 +28,21 @@ impl Case {
 
     pub fn moderator(&self) -> UserId {
         UserId::new(self.moderator_id as u64)
+    }
+}
+
+/// A punishment that's still in force.
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+pub struct Punishment {
+    user_id: i64,
+    pub kind: String,
+    pub ends_at: Option<i64>,
+    pub data: String,
+}
+
+impl Punishment {
+    pub fn user(&self) -> UserId {
+        UserId::new(self.user_id as u64)
     }
 }
 
@@ -142,42 +159,131 @@ impl Db {
         Ok(())
     }
 
-    pub async fn save_jailed_roles(&self, user: UserId, roles: &[RoleId]) -> anyhow::Result<()> {
-        sqlx::query("INSERT OR REPLACE INTO jailed (user_id, roles) VALUES (?, ?)")
+    /// Deletes every case about a user and returns how many there were.
+    pub async fn delete_cases(&self, user: UserId) -> anyhow::Result<u64> {
+        let result = sqlx::query("DELETE FROM cases WHERE user_id = ?")
             .bind(user.get() as i64)
-            .bind(crate::settings::join_roles(roles))
+            .execute(&self.0)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn set_case_proof(&self, id: i64, link: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE cases SET proof = ? WHERE id = ?")
+            .bind(link)
+            .bind(id)
             .execute(&self.0)
             .await?;
         Ok(())
     }
 
-    pub async fn jailed_roles(&self, user: UserId) -> anyhow::Result<Vec<RoleId>> {
-        let roles: Option<String> =
-            sqlx::query_scalar("SELECT roles FROM jailed WHERE user_id = ?")
-                .bind(user.get() as i64)
-                .fetch_optional(&self.0)
-                .await?;
-        Ok(crate::settings::parse_ids(&roles.unwrap_or_default()))
+    pub async fn recent_bans(&self, limit: i64) -> anyhow::Result<Vec<Case>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM cases WHERE action IN ('Ban', 'Softban', 'Hardban')
+             ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.0)
+        .await?)
     }
 
-    pub async fn clear_jailed_roles(&self, user: UserId) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM jailed WHERE user_id = ?")
+    /// Saves a punishment as being in force, replacing any earlier one of its kind.
+    pub async fn start(
+        &self,
+        user: UserId,
+        kind: &str,
+        ends_at: Option<i64>,
+        data: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO punishments (user_id, kind, ends_at, data)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(user.get() as i64)
+        .bind(kind)
+        .bind(ends_at)
+        .bind(data)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn end(&self, user: UserId, kind: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM punishments WHERE user_id = ? AND kind = ?")
             .bind(user.get() as i64)
+            .bind(kind)
             .execute(&self.0)
             .await?;
+        Ok(())
+    }
+
+    pub async fn active(&self, user: UserId, kind: &str) -> anyhow::Result<Option<Punishment>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM punishments WHERE user_id = ? AND kind = ?")
+                .bind(user.get() as i64)
+                .bind(kind)
+                .fetch_optional(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn active_for(&self, user: UserId) -> anyhow::Result<Vec<Punishment>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM punishments WHERE user_id = ?")
+                .bind(user.get() as i64)
+                .fetch_all(&self.0)
+                .await?,
+        )
+    }
+
+    /// Everything in force, soonest to end first.
+    pub async fn all_active(&self) -> anyhow::Result<Vec<Punishment>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM punishments ORDER BY ends_at IS NULL, ends_at, user_id")
+                .fetch_all(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn due(&self, now: i64) -> anyhow::Result<Vec<Punishment>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM punishments WHERE ends_at <= ? ORDER BY ends_at")
+                .bind(now)
+                .fetch_all(&self.0)
+                .await?,
+        )
+    }
+
+    /// Moves a punishment's end, unless it has been changed in the meantime.
+    pub async fn postpone(&self, punishment: &Punishment, ends_at: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE punishments SET ends_at = ? WHERE user_id = ? AND kind = ? AND ends_at = ?",
+        )
+        .bind(ends_at)
+        .bind(punishment.user_id)
+        .bind(&punishment.kind)
+        .bind(punishment.ends_at)
+        .execute(&self.0)
+        .await?;
         Ok(())
     }
 
     /// Returns false if the channel is already locked.
-    pub async fn add_lock(&self, channel: ChannelId, lock: &Lock) -> anyhow::Result<bool> {
+    pub async fn add_lock(
+        &self,
+        channel: ChannelId,
+        lock: &Lock,
+        bulk: bool,
+    ) -> anyhow::Result<bool> {
         let result = sqlx::query(
-            "INSERT INTO locked_channels (channel_id, role_id, allow, deny)
-             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO locked_channels (channel_id, role_id, allow, deny, bulk)
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         )
         .bind(channel.get() as i64)
         .bind(lock.role.get() as i64)
         .bind(lock.allow.bits() as i64)
         .bind(lock.deny.bits() as i64)
+        .bind(bulk)
         .execute(&self.0)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -195,6 +301,18 @@ impl Db {
             allow: Permissions::from_bits_truncate(allow as u64),
             deny: Permissions::from_bits_truncate(deny as u64),
         }))
+    }
+
+    /// The channels locked by a server-wide lockdown.
+    pub async fn bulk_locks(&self) -> anyhow::Result<Vec<ChannelId>> {
+        let ids: Vec<i64> =
+            sqlx::query_scalar("SELECT channel_id FROM locked_channels WHERE bulk = 1")
+                .fetch_all(&self.0)
+                .await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| ChannelId::new(id as u64))
+            .collect())
     }
 
     pub async fn remove_lock(&self, channel: ChannelId) -> anyhow::Result<()> {
@@ -272,21 +390,50 @@ mod tests {
             allow: Permissions::empty(),
             deny: Permissions::SEND_MESSAGES,
         };
-        assert!(db.add_lock(channel, &original).await.unwrap());
-        assert!(!db.add_lock(channel, &second).await.unwrap());
+        assert!(db.add_lock(channel, &original, true).await.unwrap());
+        assert!(!db.add_lock(channel, &second, false).await.unwrap());
         assert_eq!(db.lock(channel).await.unwrap().unwrap(), original);
+        assert_eq!(db.bulk_locks().await.unwrap(), [channel]);
         db.remove_lock(channel).await.unwrap();
         assert!(db.lock(channel).await.unwrap().is_none());
     }
 
     #[tokio::test]
-    async fn jailed_roles_survive_a_round_trip() {
+    async fn only_timed_punishments_come_due() {
         let db = memory().await;
-        let user = UserId::new(1);
-        let roles = [RoleId::new(10), RoleId::new(20)];
-        db.save_jailed_roles(user, &roles).await.unwrap();
-        assert_eq!(db.jailed_roles(user).await.unwrap(), roles);
-        db.clear_jailed_roles(user).await.unwrap();
-        assert!(db.jailed_roles(user).await.unwrap().is_empty());
+        let (early, late, forever) = (UserId::new(1), UserId::new(2), UserId::new(3));
+        db.start(early, "jail", Some(100), "10 20").await.unwrap();
+        db.start(late, "jail", Some(200), "").await.unwrap();
+        db.start(forever, "jail", None, "").await.unwrap();
+
+        let due = db.due(150).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].user(), due[0].data.as_str()), (early, "10 20"));
+
+        // Extended by staff after it was looked up: the retry must not shorten it.
+        db.start(early, "jail", Some(900), "10 20").await.unwrap();
+        db.postpone(&due[0], 160).await.unwrap();
+        let active = db.active(early, "jail").await.unwrap().unwrap();
+        assert_eq!(active.ends_at, Some(900));
+
+        db.end(early, "jail").await.unwrap();
+        assert!(db.active(early, "jail").await.unwrap().is_none());
+        assert_eq!(db.all_active().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn clearing_cases_leaves_other_users_alone() {
+        let db = memory().await;
+        let (one, two) = (UserId::new(1), UserId::new(2));
+        db.add_case(one, two, "Ban", "a", None).await.unwrap();
+        db.add_case(one, two, "Note", "b", None).await.unwrap();
+        let kept = db.add_case(two, one, "Softban", "c", None).await.unwrap();
+        db.set_case_proof(kept, "link").await.unwrap();
+
+        assert_eq!(db.recent_bans(10).await.unwrap().len(), 2);
+        assert_eq!(db.delete_cases(one).await.unwrap(), 2);
+        let bans = db.recent_bans(10).await.unwrap();
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0].proof.as_deref(), Some("link"));
     }
 }
