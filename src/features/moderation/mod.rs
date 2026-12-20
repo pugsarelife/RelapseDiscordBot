@@ -5,13 +5,16 @@ mod channels;
 mod enforce;
 mod expiry;
 mod members;
+mod nukes;
 mod restrict;
 mod snipe;
+mod tools;
 
 use poise::serenity_prelude::{Context, FullEvent, GuildId};
 
-pub use action::{Action, Target};
+pub use action::{Action, Placeholders, Target};
 pub use expiry::run as end_expired_punishments;
+pub use nukes::run as run_scheduled_nukes;
 pub use restrict::{Restriction, prepare};
 pub use snipe::Snipes;
 
@@ -41,7 +44,8 @@ pub fn commands() -> Vec<poise::Command<Data, Error>> {
         channels::hide(),
         channels::unhide(),
         channels::slowmode(),
-        channels::nuke(),
+        nukes::nuke(),
+        tools::channel(),
         cases::history(),
         cases::punished(),
         cases::case(),
@@ -59,6 +63,7 @@ fn server_of(event: &FullEvent) -> Option<GuildId> {
         FullEvent::MessageDelete { guild_id, .. } => *guild_id,
         FullEvent::MessageUpdate { event, .. } => event.guild_id,
         FullEvent::ReactionRemove { removed_reaction } => removed_reaction.guild_id,
+        FullEvent::ThreadUpdate { new, .. } => Some(new.guild_id),
         _ => None,
     }
 }
@@ -101,6 +106,7 @@ pub async fn on_event(ctx: &Context, data: &Data, event: &FullEvent) -> Result<(
             snipe::on_reaction_remove(data, removed_reaction);
             Ok(())
         }
+        FullEvent::ThreadUpdate { new, .. } => tools::on_thread_update(ctx, data, new).await,
         _ => Ok(()),
     }
 }

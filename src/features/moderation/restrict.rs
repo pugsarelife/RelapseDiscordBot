@@ -9,7 +9,7 @@ use super::enforce::{Order, audit_reason, authorize_member, bot_height, fetch_me
 use crate::notice::notice;
 use crate::ranks::{moderator, role_height};
 use crate::settings::{
-    JAIL_CELLS, JAIL_CHANNEL, MODERATORS, SENIORS, Settings, join_roles, parse_ids,
+    JAIL_CELLS, JAIL_CHANNEL, MODERATORS, SENIORS, Settings, join_ids, parse_ids,
 };
 use crate::{Context, Data, Error, duration};
 
@@ -385,7 +385,7 @@ async fn restrict(
             let ends_at = secs.map(|secs| duration::now() + secs as i64);
             let kind = restriction.kind();
             data.db
-                .start(user.id, kind, ends_at, &join_roles(&taken))
+                .start(user.id, kind, ends_at, &join_ids(&taken))
                 .await?;
             let edit = serenity::EditMember::new()
                 .roles(roles)

@@ -6,12 +6,12 @@ use serenity::{
     CreateSelectMenuKind as Menu,
 };
 
-use super::moderation::{Action, Restriction, Target, prepare};
+use super::moderation::{Action, Placeholders, Restriction, Target, prepare};
 use crate::modlog::BLUE;
 use crate::notice::{Notice, notice};
 use crate::ranks::admin;
 use crate::settings::{
-    JAIL_CELLS, JAIL_CHANNEL, LOCKDOWN_ROLE, MOD_LOG, MODERATORS, SENIORS, Settings, join_roles,
+    JAIL_CELLS, JAIL_CHANNEL, LOCKDOWN_ROLE, MOD_LOG, MODERATORS, SENIORS, Settings, join_ids,
 };
 use crate::{ApplicationContext, Context, Error};
 
@@ -22,7 +22,7 @@ const PANEL_LIFETIME: Duration = Duration::from_secs(14 * 60);
 #[poise::command(
     slash_command,
     guild_only,
-    subcommands("server", "messages"),
+    subcommands("server", "messages", "preview"),
     subcommand_required,
     default_member_permissions = "ADMINISTRATOR"
 )]
@@ -119,7 +119,7 @@ async fn apply(
                 .copied()
                 .filter(|r| r.get() != everyone)
                 .collect();
-            data.db.set(key, &join_roles(&roles)).await?;
+            data.db.set(key, &join_ids(&roles)).await?;
             Ok(None)
         }
         Kind::Button => {
@@ -267,5 +267,41 @@ async fn messages(
     let saved = format!("Messages for {} saved.", punishment.title().to_lowercase());
     let reply = poise::CreateReply::default().content(saved).ephemeral(true);
     ctx.send(reply).await?;
+    Ok(())
+}
+
+/// See what is sent when a member is punished
+#[poise::command(slash_command, guild_only, ephemeral, check = "admin")]
+async fn preview(
+    ctx: Context<'_>,
+    #[description = "Which punishment"] punishment: Action,
+) -> Result<(), Error> {
+    let settings = ctx.data().db.settings().await?;
+    let you = format!("<@{}>", ctx.author().id);
+    let server = ctx
+        .guild()
+        .map_or(String::new(), |guild| guild.name.clone());
+    let example = Placeholders {
+        user: &you,
+        moderator: &you,
+        server: &server,
+        reason: "Example reason",
+        secs: Some(60 * 60),
+    };
+    let mut embed = serenity::CreateEmbed::new()
+        .title(format!("{} messages", punishment.title()))
+        .color(BLUE);
+    for (name, target) in [
+        ("Direct message", Target::Dm),
+        ("Message in the channel", Target::Channel),
+    ] {
+        let text = match punishment.template(target, &settings) {
+            // An embed field holds at most 1024 characters.
+            Some(text) => example.fill(text).chars().take(1024).collect(),
+            None => "Nothing is sent".to_owned(),
+        };
+        embed = embed.field(name, text, false);
+    }
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
 }

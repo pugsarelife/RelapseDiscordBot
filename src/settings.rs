@@ -51,7 +51,7 @@ pub fn parse_ids<T: From<std::num::NonZeroU64>>(text: &str) -> Vec<T> {
         .collect()
 }
 
-pub fn join_roles(roles: &[RoleId]) -> String {
-    let ids: Vec<_> = roles.iter().map(|role| role.get().to_string()).collect();
+pub fn join_ids<T: Copy + Into<u64>>(ids: &[T]) -> String {
+    let ids: Vec<_> = ids.iter().map(|id| (*id).into().to_string()).collect();
     ids.join(" ")
 }

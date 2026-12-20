@@ -4,12 +4,11 @@ use serenity::{PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId
 use tracing::warn;
 
 use super::action::NO_REASON;
-use crate::confirm::confirm;
 use crate::db::Lock;
 use crate::modlog::{self, BLUE, GREEN, ORANGE, RED};
 use crate::notice::notice;
 use crate::ranks::{admin, moderator, senior};
-use crate::settings::{JAIL_CHANNEL, LOCKDOWN_IGNORED, LOCKDOWN_ROLE, MOD_LOG, Settings};
+use crate::settings::{JAIL_CHANNEL, LOCKDOWN_IGNORED, LOCKDOWN_ROLE, Settings, join_ids};
 use crate::{Context, Data, Error, duration};
 
 const SENDING: Permissions =
@@ -154,7 +153,7 @@ async fn reactions(
 }
 
 /// Fetches the channel from Discord, so its permissions are current.
-async fn fetch(
+pub async fn fetch(
     ctx: Context<'_>,
     channel: Option<serenity::GuildChannel>,
 ) -> Result<serenity::GuildChannel, Error> {
@@ -401,8 +400,7 @@ async fn ignore(
     if added {
         ignored.push(channel.id);
     }
-    let ids: Vec<_> = ignored.iter().map(|id| id.get().to_string()).collect();
-    db.set(LOCKDOWN_IGNORED, &ids.join(" ")).await?;
+    db.set(LOCKDOWN_IGNORED, &join_ids(&ignored)).await?;
 
     let verb = if added {
         "will now skip"
@@ -418,28 +416,83 @@ async fn ignore(
     Ok(())
 }
 
-/// Shows or hides a channel for a role, keeping its other permissions.
+/// The role that stands for ordinary members, as chosen in `/setup`.
+pub async fn default_role(data: &Data) -> Result<RoleId, Error> {
+    let role = data.db.settings().await?.role(LOCKDOWN_ROLE);
+    Ok(role.unwrap_or(data.guild_id.everyone_role()))
+}
+
+pub fn role_name(data: &Data, role: RoleId) -> String {
+    if role == data.guild_id.everyone_role() {
+        "@everyone".to_owned()
+    } else {
+        format!("<@&{role}>")
+    }
+}
+
+/// Denies permissions in a channel or stops denying them, keeping everything else.
+pub async fn set_denied(
+    ctx: &serenity::Context,
+    channel: &serenity::GuildChannel,
+    kind: PermissionOverwriteType,
+    permissions: Permissions,
+    denied: bool,
+) -> Result<(), Error> {
+    let current = channel
+        .permission_overwrites
+        .iter()
+        .find(|o| o.kind == kind);
+    let (allow, deny) = current.map_or((Permissions::empty(), Permissions::empty()), |found| {
+        (found.allow, found.deny)
+    });
+    let changed = PermissionOverwrite {
+        allow: if denied { allow - permissions } else { allow },
+        deny: if denied {
+            deny | permissions
+        } else {
+            deny - permissions
+        },
+        kind,
+    };
+    channel.create_permission(ctx, changed).await?;
+    Ok(())
+}
+
+/// Shows or hides a channel for a member or role.
 async fn set_hidden(
     ctx: Context<'_>,
     channel: Option<serenity::GuildChannel>,
-    role: Option<RoleId>,
+    role: Option<serenity::Role>,
+    member: Option<serenity::User>,
     hidden: bool,
 ) -> Result<(), Error> {
+    if role.is_some() && member.is_some() {
+        return Err(notice("Choose a role or a member, not both."));
+    }
     ctx.defer_ephemeral().await?;
     let data = ctx.data();
     let channel = fetch(ctx, channel).await?;
-    let role = match role {
-        Some(role) => role,
-        None => {
-            let settings = data.db.settings().await?;
-            let default = settings.role(LOCKDOWN_ROLE);
-            default.unwrap_or(data.guild_id.everyone_role())
+    let bot_id = ctx.framework().bot_id();
+    let (kind, who) = match (member, role) {
+        (Some(member), _) if member.id == bot_id => {
+            return Err(notice("I need to see the channel to manage it."));
+        }
+        (Some(member), _) => (
+            PermissionOverwriteType::Member(member.id),
+            format!("<@{}>", member.id),
+        ),
+        (None, role) => {
+            let role = match role {
+                Some(role) => role.id,
+                None => default_role(data).await?,
+            };
+            (PermissionOverwriteType::Role(role), role_name(data, role))
         }
     };
     let view = Permissions::VIEW_CHANNEL;
     if hidden {
         // Otherwise the bot could hide the channel from itself.
-        let bot = PermissionOverwriteType::Member(ctx.framework().bot_id());
+        let bot = PermissionOverwriteType::Member(bot_id);
         let own = channel.permission_overwrites.iter().find(|o| o.kind == bot);
         let (allow, deny) = own.map_or((Permissions::empty(), Permissions::empty()), |own| {
             (own.allow, own.deny)
@@ -451,59 +504,43 @@ async fn set_hidden(
         };
         channel.create_permission(ctx, own).await?;
     }
-    let kind = PermissionOverwriteType::Role(role);
-    let current = channel
-        .permission_overwrites
-        .iter()
-        .find(|o| o.kind == kind);
-    let (allow, deny) = current.map_or((Permissions::empty(), Permissions::empty()), |found| {
-        (found.allow, found.deny)
-    });
-    let changed = PermissionOverwrite {
-        allow: if hidden { allow - view } else { allow },
-        deny: if hidden { deny | view } else { deny - view },
-        kind,
-    };
-    channel.create_permission(ctx, changed).await?;
+    set_denied(ctx.serenity_context(), &channel, kind, view, hidden).await?;
 
     let verb = if hidden { "hidden" } else { "shown" };
-    let shown_role = if role == data.guild_id.everyone_role() {
-        "@everyone".to_owned()
-    } else {
-        format!("<@&{role}>")
-    };
     let embed = modlog::entry(ctx.author().id, &format!("Channel {verb}"), BLUE)
         .field("Channel", format!("<#{}>", channel.id), true)
-        .field("Role", &shown_role, true);
+        .field(if hidden { "From" } else { "To" }, &who, true);
     let reply = match hidden {
-        true => format!("<#{}> is now hidden from {shown_role}.", channel.id),
-        false => format!("<#{}> is no longer hidden from {shown_role}.", channel.id),
+        true => format!("<#{}> is now hidden from {who}.", channel.id),
+        false => format!("<#{}> is no longer hidden from {who}.", channel.id),
     };
     modlog::post_and_reply(ctx, embed, reply).await
 }
 
-/// Hide a channel from members or a role
+/// Hide a channel from members, a role or one member
 #[poise::command(slash_command, guild_only, ephemeral, check = "moderator")]
 pub async fn hide(
     ctx: Context<'_>,
     #[description = "Channel to hide (this one by default)"] channel: Option<
         serenity::GuildChannel,
     >,
-    #[description = "Who to hide it from (all members by default)"] role: Option<serenity::Role>,
+    #[description = "Role to hide it from (all members by default)"] role: Option<serenity::Role>,
+    #[description = "Member to hide it from"] member: Option<serenity::User>,
 ) -> Result<(), Error> {
-    set_hidden(ctx, channel, role.map(|role| role.id), true).await
+    set_hidden(ctx, channel, role, member, true).await
 }
 
-/// Stop hiding a channel from members or a role
+/// Stop hiding a channel from members, a role or one member
 #[poise::command(slash_command, guild_only, ephemeral, check = "moderator")]
 pub async fn unhide(
     ctx: Context<'_>,
     #[description = "Channel to show (this one by default)"] channel: Option<
         serenity::GuildChannel,
     >,
-    #[description = "Who to show it to (all members by default)"] role: Option<serenity::Role>,
+    #[description = "Role to show it to (all members by default)"] role: Option<serenity::Role>,
+    #[description = "Member to show it to"] member: Option<serenity::User>,
 ) -> Result<(), Error> {
-    set_hidden(ctx, channel, role.map(|role| role.id), false).await
+    set_hidden(ctx, channel, role, member, false).await
 }
 
 /// Limit how often members can send messages
@@ -536,63 +573,6 @@ pub async fn slowmode(
         .field("Channel", format!("<#{channel}>"), true)
         .field("Delay", &shown, true);
     modlog::post_and_reply(ctx, embed, format!("Slowmode in <#{channel}> is {shown}.")).await
-}
-
-/// Delete this channel and replace it with an empty copy
-#[poise::command(slash_command, guild_only, ephemeral, check = "admin")]
-pub async fn nuke(ctx: Context<'_>) -> Result<(), Error> {
-    let old = fetch(ctx, None).await?;
-    let data = ctx.data();
-    let settings = data.db.settings().await?;
-    if [settings.channel(MOD_LOG), settings.channel(JAIL_CHANNEL)].contains(&Some(old.id)) {
-        return Err(notice("The mod log and jail channels can't be nuked."));
-    }
-    if data.db.lock(old.id).await?.is_some() {
-        return Err(notice("Unlock this channel first."));
-    }
-    let question = format!(
-        "Permanently delete **every message** in <#{}>? The channel is replaced with an empty copy, and links, webhooks and integrations that use it stop working.",
-        old.id
-    );
-    if !confirm(ctx, &question, "Delete everything").await? {
-        return Ok(());
-    }
-
-    let mut copy = serenity::CreateChannel::new(&old.name)
-        .kind(old.kind)
-        .position(old.position)
-        .nsfw(old.nsfw)
-        .permissions(old.permission_overwrites.clone());
-    if let Some(topic) = old.topic.as_ref().filter(|topic| !topic.is_empty()) {
-        copy = copy.topic(topic);
-    }
-    if let Some(parent) = old.parent_id {
-        copy = copy.category(parent);
-    }
-    if let Some(delay) = old.rate_limit_per_user {
-        copy = copy.rate_limit_per_user(delay);
-    }
-    let new = data.guild_id.create_channel(ctx, copy).await?;
-    if let Err(err) = old.delete(ctx).await {
-        // Discord won't delete some channels, such as the rules channel.
-        new.delete(ctx).await?;
-        return Err(err.into());
-    }
-
-    let mut ignored = settings.channels(LOCKDOWN_IGNORED);
-    if let Some(id) = ignored.iter_mut().find(|id| **id == old.id) {
-        *id = new.id;
-        let ids: Vec<_> = ignored.iter().map(|id| id.get().to_string()).collect();
-        data.db.set(LOCKDOWN_IGNORED, &ids.join(" ")).await?;
-    }
-    // The channel the command was used in is gone, so there's nowhere to reply.
-    let embed = modlog::entry(ctx.author().id, "Channel nuked", RED).field(
-        "Channel",
-        format!("<#{}>\n{}", new.id, old.name),
-        true,
-    );
-    modlog::post(ctx.serenity_context(), data, embed).await;
-    Ok(())
 }
 
 #[cfg(test)]

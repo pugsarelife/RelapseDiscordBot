@@ -6,7 +6,7 @@ use super::restrict::{Restriction, manageable_roles};
 use crate::modlog::{self, BLUE};
 use crate::notice::notice;
 use crate::ranks::{admin, moderator, senior};
-use crate::settings::{MODERATORS, SENIORS, join_roles, parse_ids};
+use crate::settings::{MODERATORS, SENIORS, join_ids, parse_ids};
 use crate::{Context, Data, Error, duration};
 
 /// Discord's own limit on timeouts.
@@ -232,7 +232,7 @@ pub async fn stripstaff(
                 let mut saved: Vec<serenity::RoleId> = parse_ids(&jail.data);
                 saved.retain(|role| !staff.contains(role));
                 data.db
-                    .start(member.id, &jail.kind, jail.ends_at, &join_roles(&saved))
+                    .start(member.id, &jail.kind, jail.ends_at, &join_ids(&saved))
                     .await?;
             }
             Ok(())

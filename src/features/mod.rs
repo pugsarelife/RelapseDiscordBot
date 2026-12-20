@@ -2,7 +2,7 @@ mod general;
 mod moderation;
 mod setup;
 
-pub use moderation::{Snipes, end_expired_punishments, on_event};
+pub use moderation::{Snipes, end_expired_punishments, on_event, run_scheduled_nukes};
 
 use crate::{Data, Error};
 

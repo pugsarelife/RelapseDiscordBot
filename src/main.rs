@@ -6,6 +6,7 @@ mod features;
 mod modlog;
 mod notice;
 mod ranks;
+mod renames;
 mod settings;
 
 use std::sync::Arc;
@@ -26,6 +27,7 @@ struct Shared {
     /// can't overwrite the roles saved for a jailed member.
     punishing: tokio::sync::Mutex<()>,
     snipes: features::Snipes,
+    renames: renames::Renames,
 }
 
 /// State shared by every command and event.
@@ -79,8 +81,10 @@ async fn main() -> anyhow::Result<()> {
                     guild_id,
                     punishing: tokio::sync::Mutex::new(()),
                     snipes: features::Snipes::default(),
+                    renames: renames::Renames::default(),
                 });
                 tokio::spawn(features::end_expired_punishments(ctx.clone(), data.clone()));
+                tokio::spawn(features::run_scheduled_nukes(ctx.clone(), data.clone()));
                 Ok(data)
             })
         })

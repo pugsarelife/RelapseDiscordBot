@@ -46,6 +46,26 @@ impl Punishment {
     }
 }
 
+/// A channel that's regularly replaced with an empty copy.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ScheduledNuke {
+    channel_id: i64,
+    pub every_secs: i64,
+    pub next_at: i64,
+    pub message: String,
+    archive_id: Option<i64>,
+}
+
+impl ScheduledNuke {
+    pub fn channel(&self) -> ChannelId {
+        ChannelId::new(self.channel_id as u64)
+    }
+
+    pub fn archive(&self) -> Option<ChannelId> {
+        self.archive_id.map(|id| ChannelId::new(id as u64))
+    }
+}
+
 /// The send permissions a role had in a channel before it was locked.
 #[derive(Debug, PartialEq)]
 pub struct Lock {
@@ -268,6 +288,90 @@ impl Db {
         Ok(())
     }
 
+    pub async fn schedule_nuke(
+        &self,
+        channel: ChannelId,
+        every_secs: u64,
+        next_at: i64,
+        message: &str,
+        archive: Option<ChannelId>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO scheduled_nukes
+             (channel_id, every_secs, next_at, message, archive_id) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(channel.get() as i64)
+        .bind(every_secs as i64)
+        .bind(next_at)
+        .bind(message)
+        .bind(archive.map(|id| id.get() as i64))
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn nukes(&self) -> anyhow::Result<Vec<ScheduledNuke>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM scheduled_nukes ORDER BY next_at")
+                .fetch_all(&self.0)
+                .await?,
+        )
+    }
+
+    pub async fn cancel_nuke(&self, channel: ChannelId) -> anyhow::Result<bool> {
+        let result = sqlx::query("DELETE FROM scheduled_nukes WHERE channel_id = ?")
+            .bind(channel.get() as i64)
+            .execute(&self.0)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Keeps a schedule going after its channel was replaced.
+    pub async fn move_nuke(&self, old: ChannelId, new: ChannelId) -> anyhow::Result<()> {
+        sqlx::query("UPDATE scheduled_nukes SET channel_id = ? WHERE channel_id = ?")
+            .bind(new.get() as i64)
+            .bind(old.get() as i64)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delay_nuke(&self, channel: ChannelId, next_at: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE scheduled_nukes SET next_at = ? WHERE channel_id = ?")
+            .bind(next_at)
+            .bind(channel.get() as i64)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    /// Returns whether the thread is watched now.
+    pub async fn toggle_watched(&self, thread: ChannelId) -> anyhow::Result<bool> {
+        let id = thread.get() as i64;
+        let removed = sqlx::query("DELETE FROM watched_threads WHERE thread_id = ?")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        if removed.rows_affected() > 0 {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO watched_threads (thread_id) VALUES (?)")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(true)
+    }
+
+    pub async fn watched(&self) -> anyhow::Result<Vec<ChannelId>> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT thread_id FROM watched_threads")
+            .fetch_all(&self.0)
+            .await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| ChannelId::new(id as u64))
+            .collect())
+    }
+
     /// Returns false if the channel is already locked.
     pub async fn add_lock(
         &self,
@@ -435,5 +539,26 @@ mod tests {
         let bans = db.recent_bans(10).await.unwrap();
         assert_eq!(bans.len(), 1);
         assert_eq!(bans[0].proof.as_deref(), Some("link"));
+    }
+
+    #[tokio::test]
+    async fn a_schedule_follows_its_channel_and_leaves_others_alone() {
+        let db = memory().await;
+        let (old, new, other) = (ChannelId::new(1), ChannelId::new(2), ChannelId::new(3));
+        // Due at the same moment, which must not tie them together.
+        db.schedule_nuke(old, 60, 100, "hi", Some(other))
+            .await
+            .unwrap();
+        db.schedule_nuke(other, 60, 100, "", None).await.unwrap();
+
+        db.move_nuke(old, new).await.unwrap();
+        db.delay_nuke(new, 160).await.unwrap();
+        let nukes = db.nukes().await.unwrap();
+        let due: Vec<_> = nukes.iter().map(|n| (n.channel(), n.next_at)).collect();
+        assert_eq!(due, [(other, 100), (new, 160)]);
+        assert_eq!(nukes[1].archive(), Some(other));
+
+        assert!(db.cancel_nuke(new).await.unwrap());
+        assert!(!db.cancel_nuke(new).await.unwrap());
     }
 }
