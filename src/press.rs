@@ -3,15 +3,13 @@
 
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ActionRowComponent, ComponentInteraction, ComponentInteractionDataKind as Picked,
-    CreateActionRow, CreateEmbed, CreateInteractionResponse as Response,
-    CreateInteractionResponseMessage, EditInteractionResponse, ModalInteraction,
+    ActionRowComponent, ButtonStyle, ComponentInteraction, ComponentInteractionDataKind as Picked,
+    CreateActionRow, CreateButton, CreateEmbed, CreateInteractionResponse as Response,
+    CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind as Menu,
+    CreateSelectMenuOption, EditInteractionResponse, ModalInteraction,
 };
 
 use crate::{Data, Error};
-
-/// Starts the ID of everything handled here.
-pub const PREFIX: &str = "t:";
 
 pub enum Source<'a> {
     Component(&'a ComponentInteraction),
@@ -183,4 +181,27 @@ fn private() -> CreateInteractionResponseMessage {
     CreateInteractionResponseMessage::new()
         .ephemeral(true)
         .allowed_mentions(serenity::CreateAllowedMentions::new())
+}
+
+pub fn button(id: impl Into<String>, label: &str) -> CreateButton {
+    CreateButton::new(id)
+        .label(label)
+        .style(ButtonStyle::Secondary)
+}
+
+pub fn menu(
+    id: String,
+    placeholder: &str,
+    options: Vec<CreateSelectMenuOption>,
+) -> CreateActionRow {
+    let menu = CreateSelectMenu::new(id, Menu::String { options });
+    CreateActionRow::SelectMenu(menu.placeholder(placeholder))
+}
+
+pub fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let start: String = text.chars().take(max - 1).collect();
+    format!("{start}…")
 }

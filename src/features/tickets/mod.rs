@@ -6,7 +6,6 @@ mod desk;
 mod hours;
 mod menu;
 mod open;
-mod press;
 mod schema;
 mod stats;
 mod store;
@@ -21,9 +20,12 @@ use tracing::error;
 pub use automation::run as run_ticket_timers;
 pub use commands::tickets;
 
+use crate::press::{Press, Source};
 use crate::{Data, Error};
 use desk::Desk;
-use press::{PREFIX, Press, Source};
+
+/// Starts the ID of every ticket button, menu and form.
+const PREFIX: &str = "t:";
 
 /// What tickets keep in memory. Everything else is in the database.
 #[derive(Default)]

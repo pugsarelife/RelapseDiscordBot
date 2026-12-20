@@ -10,12 +10,13 @@ use serenity::{
 
 use super::desk::{Desk, build, button_style, emoji, make_button};
 use super::open::choices;
-use super::press::{Press, View};
 use super::schema::{COLORS, Input, Kind, PICKERS, Setting};
 use super::store::{Item, Ticket};
 use super::{hours, vars};
+use crate::duration::compact;
 use crate::modlog::BLUE;
 use crate::notice::notice;
+use crate::press::{Press, View, button, menu, short};
 use crate::ranks::Rank;
 use crate::{Error, duration};
 
@@ -23,25 +24,6 @@ const MAX_PANELS: usize = 15;
 const MAX_FORMS: usize = 25;
 /// Menus and shown text sit in a message with room for this many menus.
 const MAX_PICKERS: usize = 4;
-
-fn button(id: impl Into<String>, label: &str) -> CreateButton {
-    CreateButton::new(id)
-        .label(label)
-        .style(ButtonStyle::Secondary)
-}
-
-fn menu(id: String, placeholder: &str, options: Vec<CreateSelectMenuOption>) -> CreateActionRow {
-    let menu = CreateSelectMenu::new(id, Menu::String { options });
-    CreateActionRow::SelectMenu(menu.placeholder(placeholder))
-}
-
-fn short(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let start: String = text.chars().take(max - 1).collect();
-    format!("{start}…")
-}
 
 /// The list of panels or forms.
 pub fn list(desk: &Desk<'_>, kind: Kind) -> View {
@@ -413,19 +395,6 @@ fn control(desk: &Desk<'_>, item: &Item, setting: &Setting, id: String) -> Optio
         .min_values(min)
         .max_values(max);
     Some(CreateActionRow::SelectMenu(menu))
-}
-
-/// Seconds in the form people type them, like `1d12h`.
-fn compact(secs: u64) -> String {
-    let mut left = secs;
-    let mut out = String::new();
-    for (size, unit) in [(86400, "d"), (3600, "h"), (60, "m"), (1, "s")] {
-        if left >= size {
-            out.push_str(&format!("{}{unit}", left / size));
-            left %= size;
-        }
-    }
-    if out.is_empty() { "0s".to_owned() } else { out }
 }
 
 /// The pop-up for settings that are typed.

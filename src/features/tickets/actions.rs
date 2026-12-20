@@ -8,12 +8,12 @@ use serenity::{
 use tracing::warn;
 
 use super::desk::{Desk, button_style};
-use super::press::{Press, View};
 use super::schema::Kind;
 use super::store::{Ticket, mark};
 use super::{commands, stats};
 use crate::modlog::BLUE;
 use crate::notice::notice;
+use crate::press::{Press, View};
 use crate::{Error, duration};
 
 const RATE_WITHIN_SECS: i64 = 7 * 24 * 60 * 60;

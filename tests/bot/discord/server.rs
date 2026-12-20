@@ -520,6 +520,29 @@ fn handle(
             let found = state.members.get(&at(3)).cloned();
             found.ok_or_else(|| unknown("Member"))
         }
+        ("GET", ["guilds", _, "members"]) => {
+            let after = query.get("after").copied().unwrap_or(0);
+            let limit = query.get("limit").copied().unwrap_or(1) as usize;
+            let some = state.members.range(after + 1..).take(limit);
+            Ok(some.map(|(_, member)| member.clone()).collect())
+        }
+        ("GET", ["invites", code]) => {
+            let guild = match *code {
+                "ours" => SERVER,
+                "theirs" => 1001,
+                _ => return Err(unknown("Invite")),
+            };
+            Ok(json!({
+                "type": 0, "code": code, "expires_at": null,
+                "channel": { "id": HELP.to_string(), "name": "help", "type": 0 },
+                "guild": {
+                    "id": guild.to_string(), "name": "Some server", "features": [],
+                    "icon": null, "splash": null, "banner": null, "description": null,
+                    "verification_level": 0, "vanity_url_code": null, "nsfw_level": 0,
+                    "premium_subscription_count": 0,
+                },
+            }))
+        }
         ("PATCH", ["guilds", _, "members", _]) => edit_member(state, at(3), &body),
         ("DELETE", ["guilds", _, "members", _]) => {
             if !state.members.contains_key(&at(3)) {
@@ -571,6 +594,19 @@ fn handle(
             state.roles.push(role.clone());
             let event = json!({ "guild_id": SERVER.to_string(), "role": role });
             state.emit("GUILD_ROLE_CREATE", event);
+            Ok(role)
+        }
+        ("PATCH", ["guilds", _, "roles", _]) => {
+            let bot = height(state, &state.role_ids(BOT));
+            if height(state, &[at(3)]) >= bot {
+                return Err((403, 50013, "Missing Permissions".into()));
+            }
+            let role = state.roles.iter_mut().find(|role| id(role) == at(3));
+            let role = role.ok_or_else(|| unknown("Role"))?;
+            merge(role, &body);
+            let role = role.clone();
+            let event = json!({ "guild_id": SERVER.to_string(), "role": role });
+            state.emit("GUILD_ROLE_UPDATE", event);
             Ok(role)
         }
         ("GET", ["guilds", _, "roles"]) => Ok(state.roles.clone().into()),
@@ -740,6 +776,15 @@ pub fn upload(state: &mut State, files: Files) -> Vec<Value> {
             "id": id.to_string(), "filename": name, "size": bytes.len(),
             "url": url, "proxy_url": url,
         });
+        let mut file = file;
+        if name.ends_with(".png") {
+            file["width"] = 100.into();
+            file["height"] = 100.into();
+            file["content_type"] = "image/png".into();
+        }
+        if name == "voice-message.ogg" {
+            file["duration_secs"] = 2.5.into();
+        }
         state.files.insert(url, bytes);
         file
     });
@@ -947,9 +992,8 @@ fn follow_up(state: &mut State, token: &str, body: &Value, files: Files) -> Resu
         let interaction = state.interactions.get_mut(token).unwrap();
         interaction.original = Some(id(&message));
         interaction.shown = Some(message.clone());
-    } else {
-        // The answer has the whole message, so the bot doesn't need to read it back.
-        state.read.insert(id(&message));
     }
+    // The answer has the whole message, so the bot doesn't need to read it back.
+    state.read.insert(id(&message));
     Ok(message)
 }

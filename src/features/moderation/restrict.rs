@@ -308,13 +308,17 @@ pub async fn on_member_join(
 }
 
 /// The role for a restriction, if it's set up and still exists.
-async fn restriction_role(ctx: Context<'_>, restriction: Restriction) -> Result<RoleId, Error> {
-    let settings = ctx.data().db.settings().await?;
+async fn restriction_role(
+    ctx: &serenity::Context,
+    data: &Data,
+    restriction: Restriction,
+) -> Result<RoleId, Error> {
+    let settings = data.db.settings().await?;
     settings
         .role(restriction.role_key())
         .filter(|id| {
-            ctx.guild()
-                .is_some_and(|guild| guild.roles.contains_key(id))
+            let guild = ctx.cache.guild(data.guild_id);
+            guild.is_some_and(|guild| guild.roles.contains_key(id))
         })
         .ok_or_else(|| {
             notice("Jail and mutes aren't set up. An administrator can do that in `/setup server`.")
@@ -336,6 +340,78 @@ pub async fn manageable_roles(ctx: &serenity::Context, data: &Data) -> Result<Ve
         .collect())
 }
 
+/// A punishment that's ready to start.
+pub struct Plan {
+    restriction: Restriction,
+    user: UserId,
+    /// The member's roles with the punishment.
+    roles: Vec<RoleId>,
+    /// What they get back when it ends.
+    taken: Vec<RoleId>,
+}
+
+impl Plan {
+    /// Works out which roles change. The caller must hold the `punishing` lock until the
+    /// punishment has started.
+    pub async fn new(
+        ctx: &serenity::Context,
+        data: &Data,
+        restriction: Restriction,
+        member: &serenity::Member,
+    ) -> Result<Self, Error> {
+        let role = restriction_role(ctx, data, restriction).await?;
+        if member.roles.contains(&role) {
+            return Err(notice("That member already has this punishment."));
+        }
+        let (mut taken, mut roles): (Vec<RoleId>, Vec<RoleId>) = if restriction == Restriction::Jail
+        {
+            let manageable = manageable_roles(ctx, data).await?;
+            member
+                .roles
+                .iter()
+                .copied()
+                .partition(|role| manageable.contains(role))
+        } else {
+            (Vec::new(), member.roles.clone())
+        };
+        roles.push(role);
+        // Left over if someone took the role off by hand. Don't lose the saved roles.
+        let user = member.user.id;
+        if let Some(earlier) = data.db.active(user, restriction.kind()).await? {
+            taken.extend(parse_ids::<RoleId>(&earlier.data));
+        }
+        Ok(Self {
+            restriction,
+            user,
+            roles,
+            taken,
+        })
+    }
+
+    pub async fn start(
+        self,
+        ctx: &serenity::Context,
+        data: &Data,
+        secs: Option<u64>,
+        audit: &str,
+    ) -> Result<(), Error> {
+        // Saved before the roles are taken, so a crash can't lose them.
+        let ends_at = secs.map(|secs| duration::now() + secs as i64);
+        let kind = self.restriction.kind();
+        data.db
+            .start(self.user, kind, ends_at, &join_ids(&self.taken))
+            .await?;
+        let edit = serenity::EditMember::new()
+            .roles(self.roles)
+            .audit_log_reason(audit);
+        if let Err(err) = data.guild_id.edit_member(ctx, self.user, edit).await {
+            data.db.end(self.user, kind).await?;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
 async fn restrict(
     ctx: Context<'_>,
     restriction: Restriction,
@@ -348,27 +424,8 @@ async fn restrict(
     ctx.defer_ephemeral().await?;
     let data = ctx.data();
     let guard = data.punishing.lock().await;
-    let role = restriction_role(ctx, restriction).await?;
     let member = authorize_member(ctx, user, true).await?;
-    if member.roles.contains(&role) {
-        return Err(notice("That member already has this punishment."));
-    }
-
-    let (mut taken, mut roles): (Vec<RoleId>, Vec<RoleId>) = if restriction == Restriction::Jail {
-        let manageable = manageable_roles(ctx.serenity_context(), data).await?;
-        member
-            .roles
-            .iter()
-            .copied()
-            .partition(|role| manageable.contains(role))
-    } else {
-        (Vec::new(), member.roles.clone())
-    };
-    roles.push(role);
-    // Left over if someone took the role off by hand. Don't lose the saved roles.
-    if let Some(earlier) = data.db.active(user.id, restriction.kind()).await? {
-        taken.extend(parse_ids::<RoleId>(&earlier.data));
-    }
+    let plan = Plan::new(ctx.serenity_context(), data, restriction, &member).await?;
 
     let reason = reason.as_deref().unwrap_or(NO_REASON);
     let audit = audit_reason(ctx, reason);
@@ -379,24 +436,8 @@ async fn restrict(
         secs,
         silent: silent.unwrap_or(false),
     };
-    order
-        .carry_out(ctx, async {
-            // Saved before the roles are taken, so a crash can't lose them.
-            let ends_at = secs.map(|secs| duration::now() + secs as i64);
-            let kind = restriction.kind();
-            data.db
-                .start(user.id, kind, ends_at, &join_ids(&taken))
-                .await?;
-            let edit = serenity::EditMember::new()
-                .roles(roles)
-                .audit_log_reason(&audit);
-            if let Err(err) = data.guild_id.edit_member(ctx, user.id, edit).await {
-                data.db.end(user.id, kind).await?;
-                return Err(err.into());
-            }
-            Ok(())
-        })
-        .await?;
+    let start = plan.start(ctx.serenity_context(), data, secs, &audit);
+    order.carry_out(ctx, start).await?;
 
     if restriction == Restriction::Jail
         && let Err(err) = open_cell(ctx.serenity_context(), data, user).await
@@ -410,7 +451,7 @@ async fn restrict(
 }
 
 /// Gives a jailed member a private thread, if cells are turned on.
-async fn open_cell(
+pub async fn open_cell(
     ctx: &serenity::Context,
     data: &Data,
     user: &serenity::User,
@@ -492,7 +533,7 @@ async fn lift(
     let data = ctx.data();
     let _guard = data.punishing.lock().await;
     let member = authorize_member(ctx, user, true).await?;
-    let role = restriction_role(ctx, restriction).await?;
+    let role = restriction_role(ctx.serenity_context(), data, restriction).await?;
     let active = data.db.active(user.id, restriction.kind()).await?;
     if active.is_none() && !member.roles.contains(&role) {
         return Err(notice("That member doesn't have this punishment."));

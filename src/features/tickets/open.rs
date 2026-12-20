@@ -14,13 +14,13 @@ use tracing::warn;
 use super::access::{Team, overwrites};
 use super::desk::{Desk, Outgoing, build, channel_name, color, emoji};
 use super::hours::{Hours, zone};
-use super::press::{Press, Source, View};
 use super::schema::{DROPDOWN, Kind, PICKERS};
 use super::store::{Item, NewTicket};
 use super::vars::{self, Answer};
 use crate::features::moderation::is_not_found;
 use crate::modlog::BLUE;
 use crate::notice::notice;
+use crate::press::{Press, Source, View};
 use crate::ranks::Rank;
 use crate::{Error, duration};
 

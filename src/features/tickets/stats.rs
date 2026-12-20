@@ -8,10 +8,10 @@ use jiff::tz::TimeZone;
 use poise::serenity_prelude as serenity;
 use serenity::{CreateActionRow, CreateButton, CreateEmbed, UserId};
 
-use super::press::View;
 use super::store::{Event, Ticket};
 use crate::duration;
 use crate::modlog::BLUE;
+use crate::press::View;
 
 pub const SECTIONS: &[(&str, &str)] = &[
     ("overview", "Overview"),

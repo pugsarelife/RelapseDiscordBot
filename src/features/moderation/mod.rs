@@ -1,4 +1,5 @@
 mod action;
+mod auto;
 mod bans;
 mod cases;
 mod channels;
@@ -13,10 +14,13 @@ mod tools;
 use poise::serenity_prelude::{Context, FullEvent, GuildId};
 
 pub use action::{Action, Placeholders, Target};
-pub use enforce::is_not_found;
+pub use auto::{Sentence, punish};
+pub use channels::{lock_all, unlock_all};
+pub use enforce::{fetch_member, is_not_found};
 pub use expiry::run as end_expired_punishments;
+pub use members::NICKNAME;
 pub use nukes::run as run_scheduled_nukes;
-pub use restrict::{Restriction, prepare};
+pub use restrict::{Restriction, manageable_roles, prepare};
 pub use snipe::Snipes;
 
 use crate::{Data, Error};
@@ -91,18 +95,12 @@ pub async fn on_event(ctx: &Context, data: &Data, event: &FullEvent) -> Result<(
             channel_id,
             deleted_message_id,
             ..
-        } => {
-            snipe::on_delete(ctx, data, *channel_id, *deleted_message_id);
-            Ok(())
-        }
+        } => snipe::on_delete(ctx, data, *channel_id, *deleted_message_id).await,
         FullEvent::MessageUpdate {
             old_if_available: Some(old),
             event,
             ..
-        } => {
-            snipe::on_edit(data, old, event);
-            Ok(())
-        }
+        } => snipe::on_edit(data, old, event).await,
         FullEvent::ReactionRemove { removed_reaction } => {
             snipe::on_reaction_remove(data, removed_reaction);
             Ok(())

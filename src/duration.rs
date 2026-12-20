@@ -48,6 +48,19 @@ pub fn now() -> i64 {
         .map_or(0, |time| time.as_secs() as i64)
 }
 
+/// Seconds in the form people type them, like `1d12h`.
+pub fn compact(secs: u64) -> String {
+    let mut left = secs;
+    let mut out = String::new();
+    for (size, unit) in [(86400, "d"), (3600, "h"), (60, "m"), (1, "s")] {
+        if left >= size {
+            out.push_str(&format!("{}{unit}", left / size));
+            left %= size;
+        }
+    }
+    if out.is_empty() { "0s".to_owned() } else { out }
+}
+
 /// Formats seconds as `1 day 12 hours`.
 pub fn format(mut secs: u64) -> String {
     let mut parts = Vec::new();

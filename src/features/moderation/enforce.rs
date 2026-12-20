@@ -2,8 +2,10 @@ use poise::serenity_prelude as serenity;
 use tracing::{error, warn};
 
 use super::action::{Action, Placeholders, Target};
+use crate::features::security;
 use crate::notice::notice;
 use crate::ranks::{Height, Standing, author_standing, can_act, height};
+use crate::settings::Settings;
 use crate::{Context, Data, Error, duration, modlog};
 
 /// Shown in Discord's own audit log, where the bot is listed as the one acting.
@@ -171,25 +173,24 @@ impl Order<'_> {
         notes
     }
 
-    /// Tells the member, runs `act`, records it and replies to the staff member.
-    /// The caller must have authorized the action first.
-    pub async fn carry_out(
-        self,
-        ctx: Context<'_>,
-        act: impl Future<Output = Result<(), Error>> + Send,
-    ) -> Result<(), Error> {
-        let (data, staff) = (ctx.data(), ctx.author().id);
-        let discord = ctx.serenity_context();
-        let settings = data.db.settings().await?;
-        let template = |target| {
-            let text = self.action.template(target, &settings);
-            text.filter(|_| !self.silent)
-        };
+    fn template<'s>(&self, target: Target, settings: &'s Settings) -> Option<&'s str> {
+        let text = self.action.template(target, settings);
+        text.filter(|_| !self.silent)
+    }
 
+    /// Tells the member, runs `act` and records it. Returns notes about what failed.
+    async fn execute(
+        &self,
+        ctx: &serenity::Context,
+        data: &Data,
+        staff: serenity::UserId,
+        settings: &Settings,
+        act: impl Future<Output = Result<(), Error>> + Send,
+    ) -> Result<String, Error> {
         // Sent first, because a kicked or banned member can no longer be messaged.
-        let dm_template = template(Target::Dm);
+        let dm_template = self.template(Target::Dm, settings);
         let dm = match dm_template {
-            Some(template) => self.send_dm(discord, data, staff, template).await,
+            Some(template) => self.send_dm(ctx, data, staff, template).await,
             None => None,
         };
         if let Err(err) = act.await {
@@ -202,12 +203,30 @@ impl Order<'_> {
             return Err(err);
         }
 
-        let mut reply = format!("{} <@{}>.", self.action.past_tense(), self.user.id);
+        let mut notes = String::new();
         if dm_template.is_some() && dm.is_none() {
-            reply.push_str("\n-# I couldn't DM them.");
+            notes.push_str("\n-# I couldn't DM them.");
         }
-        reply.push_str(&self.record(discord, data, staff).await);
-        if let Some(template) = template(Target::Channel) {
+        notes.push_str(&self.record(ctx, data, staff).await);
+        Ok(notes)
+    }
+
+    /// Carries out something a staff member asked for, and replies to them.
+    /// The caller must have authorized the action first.
+    pub async fn carry_out(
+        self,
+        ctx: Context<'_>,
+        act: impl Future<Output = Result<(), Error>> + Send,
+    ) -> Result<(), Error> {
+        let (data, staff) = (ctx.data(), ctx.author().id);
+        let discord = ctx.serenity_context();
+        let settings = data.db.settings().await?;
+        let notes = self.execute(discord, data, staff, &settings, act).await?;
+        security::on_staff_action(discord, data, staff, self.action, self.user);
+
+        let mut reply = format!("{} <@{}>.", self.action.past_tense(), self.user.id);
+        reply.push_str(&notes);
+        if let Some(template) = self.template(Target::Channel, &settings) {
             let message = serenity::CreateMessage::new()
                 .content(self.fill(discord, data, staff, template))
                 .allowed_mentions(serenity::CreateAllowedMentions::new().users([self.user.id]));
@@ -216,6 +235,19 @@ impl Order<'_> {
             }
         }
         ctx.say(reply).await?;
+        Ok(())
+    }
+
+    /// Carries out something the bot decided by itself.
+    pub async fn carry_out_automatic(
+        self,
+        ctx: &serenity::Context,
+        data: &Data,
+        act: impl Future<Output = Result<(), Error>> + Send,
+    ) -> Result<(), Error> {
+        let bot = ctx.cache.current_user().id;
+        let settings = data.db.settings().await?;
+        self.execute(ctx, data, bot, &settings, act).await?;
         Ok(())
     }
 

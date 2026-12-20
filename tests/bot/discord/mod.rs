@@ -414,6 +414,22 @@ impl Discord {
         server::post(&mut state, channel, person, &payload, Vec::new())
     }
 
+    /// Writes a message with files.
+    pub fn attach(&self, person: u64, channel: u64, words: &str, files: &[(&str, &str)]) -> Value {
+        let files = files.iter().map(|(name, contents)| {
+            let contents = contents.as_bytes().to_vec();
+            ((*name).to_owned(), contents)
+        });
+        let payload = json!({ "content": words });
+        server::post(
+            &mut self.state(),
+            channel,
+            person,
+            &payload,
+            files.collect(),
+        )
+    }
+
     /// Changes a message someone wrote earlier.
     pub fn rewrite(&self, message: &Value, words: &str) {
         let payload = json!({ "content": words });
@@ -472,6 +488,68 @@ impl Discord {
         let mut event = member;
         event["guild_id"] = SERVER.to_string().into();
         state.emit("GUILD_MEMBER_ADD", event);
+    }
+
+    /// Makes an account that isn't in the server yet. New ones were made just now.
+    pub fn add_user(&self, name: &str, is_new: bool, has_avatar: bool, is_bot: bool) -> u64 {
+        let mut state = self.state();
+        let id = match is_new {
+            true => state.new_id(),
+            false => 8000 + state.users.len() as u64,
+        };
+        let avatar = has_avatar.then_some("0123456789abcdef0123456789abcdef");
+        let user = json!({
+            "id": id.to_string(), "username": name, "discriminator": "0",
+            "global_name": null, "avatar": avatar, "bot": is_bot,
+        });
+        state.users.insert(id, user);
+        id
+    }
+
+    /// Changes when someone joined to now.
+    pub fn joined_now(&self, person: u64) {
+        let now = jiff::Timestamp::now().to_string();
+        self.state().members.get_mut(&person).unwrap()["joined_at"] = now.into();
+    }
+
+    pub fn add_role(&self, name: &str, permissions: u64) -> u64 {
+        let mut state = self.state();
+        let id = state.new_id();
+        // Below the bot, like a role that was just made.
+        let role = json!({
+            "id": id.to_string(), "name": name, "permissions": permissions.to_string(),
+            "position": 2, "color": 0, "colors": { "primary_color": 0 },
+            "hoist": false, "managed": false, "mentionable": false,
+        });
+        state.roles.push(role.clone());
+        let event = json!({ "guild_id": SERVER.to_string(), "role": role });
+        state.emit("GUILD_ROLE_CREATE", event);
+        id
+    }
+
+    /// The permissions a role has.
+    pub fn role_permissions(&self, role: u64) -> u64 {
+        let state = self.state();
+        let found = state.roles.iter().find(|known| id(known) == role);
+        number(&found.unwrap()["permissions"])
+    }
+
+    /// Reports something a person did in Discord itself. The numbers are Discord's.
+    pub fn audit(&self, who: u64, action: u64, target: u64, more: Value) {
+        let mut state = self.state();
+        let mut entry = json!({
+            "id": state.new_id().to_string(), "guild_id": SERVER.to_string(),
+            "user_id": who.to_string(), "target_id": target.to_string(),
+            "action_type": action,
+        });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            entry[key] = value.clone();
+        }
+        state.emit("GUILD_AUDIT_LOG_ENTRY_CREATE", entry);
+    }
+
+    pub fn name(&self, person: u64) -> Value {
+        self.state().members[&person]["nick"].clone()
     }
 
     /// Someone changes their own nickname.
@@ -822,8 +900,12 @@ impl Discord {
         channel: u64,
     ) -> Value {
         let custom_id = data["custom_id"].as_str().unwrap_or_default();
-        // Ticket buttons always work. The others belong to a command that's still running.
-        if matches!(kind, 3 | 5) && !custom_id.starts_with("t:") {
+        // Ticket and security buttons always work. The others belong to a command that's still running.
+        if matches!(kind, 3 | 5)
+            && !["t:", "s:"]
+                .iter()
+                .any(|start| custom_id.starts_with(start))
+        {
             if let Some(message) = source {
                 self.until("the bot listens for clicks", |state| {
                     state.read.contains(&id(message)).then_some(())

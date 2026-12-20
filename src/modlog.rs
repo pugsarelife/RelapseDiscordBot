@@ -16,6 +16,15 @@ pub const FAILED: &str =
 /// Posts to the mod log. Returns false if a log is set but couldn't be posted to:
 /// the action itself already happened, so this must not fail the command.
 pub async fn post(ctx: &serenity::Context, data: &Data, embed: serenity::CreateEmbed) -> bool {
+    post_with(ctx, data, embed, Vec::new()).await
+}
+
+pub async fn post_with(
+    ctx: &serenity::Context,
+    data: &Data,
+    embed: serenity::CreateEmbed,
+    buttons: Vec<serenity::CreateActionRow>,
+) -> bool {
     let channel = match data.db.settings().await {
         Ok(settings) => settings.channel(MOD_LOG),
         Err(err) => {
@@ -26,6 +35,7 @@ pub async fn post(ctx: &serenity::Context, data: &Data, embed: serenity::CreateE
     let Some(channel) = channel else { return true };
     let message = serenity::CreateMessage::new()
         .embed(embed.timestamp(serenity::Timestamp::now()))
+        .components(buttons)
         .allowed_mentions(serenity::CreateAllowedMentions::new());
     match channel.send_message(ctx, message).await {
         Ok(_) => true,

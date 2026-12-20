@@ -5,6 +5,7 @@ use tracing::warn;
 
 use super::action::NO_REASON;
 use crate::db::Lock;
+use crate::features::security;
 use crate::modlog::{self, BLUE, GREEN, ORANGE, RED};
 use crate::notice::notice;
 use crate::ranks::{admin, moderator, senior};
@@ -107,7 +108,6 @@ async fn messages(
                 .is_none_or(|text| m.content.to_lowercase().contains(text))
         })
         .take(amount.into())
-        .map(|m| m.id)
         .collect();
     if messages.is_empty() {
         return Err(notice(
@@ -115,6 +115,7 @@ async fn messages(
         ));
     }
     ctx.channel_id().delete_messages(ctx, &messages).await?;
+    security::on_purge(ctx.serenity_context(), ctx.data(), &messages);
 
     let count = messages.len();
     let mut embed = modlog::entry(ctx.author().id, "Messages purged", BLUE)
@@ -294,27 +295,8 @@ pub async fn unlock(
     modlog::post_and_reply(ctx, embed, format!("Unlocked <#{}>.", channel.id)).await
 }
 
-/// Lock or unlock the whole server
-#[poise::command(
-    slash_command,
-    guild_only,
-    subcommands("start", "end", "ignore"),
-    subcommand_required
-)]
-pub async fn lockdown(_: Context<'_>) -> Result<(), Error> {
-    Ok(())
-}
-
-/// Lock every channel, apart from ignored ones
-#[poise::command(slash_command, guild_only, ephemeral, check = "senior")]
-async fn start(
-    ctx: Context<'_>,
-    #[description = "Why"]
-    #[max_length = 400]
-    reason: Option<String>,
-) -> Result<(), Error> {
-    ctx.defer_ephemeral().await?;
-    let data = ctx.data();
+/// Locks every channel, apart from ignored ones. Returns how many were locked and failed.
+pub async fn lock_all(ctx: &serenity::Context, data: &Data) -> Result<(usize, usize), Error> {
     let settings = data.db.settings().await?;
     let mut ignored = settings.channels(LOCKDOWN_IGNORED);
     // Jailed members need to be able to reach staff.
@@ -336,7 +318,7 @@ async fn start(
         if !has_text || ignored.contains(&channel.id) {
             continue;
         }
-        match lock_channel(ctx.serenity_context(), data, &settings, channel, true).await {
+        match lock_channel(ctx, data, &settings, channel, true).await {
             Ok(true) => locked += 1,
             // Locked earlier with /lock, so it stays locked when the lockdown ends.
             Ok(false) => {}
@@ -346,6 +328,53 @@ async fn start(
             }
         }
     }
+    Ok((locked, failed))
+}
+
+/// Unlocks what `lock_all` locked. Returns how many were unlocked and failed.
+pub async fn unlock_all(ctx: &serenity::Context, data: &Data) -> Result<(usize, usize), Error> {
+    let locks = data.db.bulk_locks().await?;
+    let channels = data.guild_id.channels(ctx).await?;
+    let (mut unlocked, mut failed) = (0, 0);
+    for id in locks {
+        let Some(channel) = channels.get(&id) else {
+            // Deleted during the lockdown.
+            data.db.remove_lock(id).await?;
+            continue;
+        };
+        match unlock_channel(ctx, data, channel).await {
+            Ok(_) => unlocked += 1,
+            Err(err) => {
+                warn!(?err, channel = %id, "failed to unlock a channel");
+                failed += 1;
+            }
+        }
+    }
+    Ok((unlocked, failed))
+}
+
+/// Lock or unlock the whole server
+#[poise::command(
+    slash_command,
+    guild_only,
+    subcommands("start", "end", "ignore"),
+    subcommand_required
+)]
+pub async fn lockdown(_: Context<'_>) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Lock every channel, apart from ignored ones
+#[poise::command(slash_command, guild_only, ephemeral, check = "senior")]
+async fn start(
+    ctx: Context<'_>,
+    #[description = "Why"]
+    #[max_length = 400]
+    reason: Option<String>,
+) -> Result<(), Error> {
+    ctx.defer_ephemeral().await?;
+    let data = ctx.data();
+    let (locked, failed) = lock_all(ctx.serenity_context(), data).await?;
     let embed = modlog::entry(ctx.author().id, "Server locked down", RED)
         .field("Locked", locked.to_string(), true)
         .field("Failed", failed.to_string(), true)
@@ -359,26 +388,10 @@ async fn start(
 async fn end(ctx: Context<'_>) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
     let data = ctx.data();
-    let locks = data.db.bulk_locks().await?;
-    if locks.is_empty() {
+    if data.db.bulk_locks().await?.is_empty() {
         return Err(notice("The server isn't locked down."));
     }
-    let channels = data.guild_id.channels(ctx).await?;
-    let (mut unlocked, mut failed) = (0, 0);
-    for id in locks {
-        let Some(channel) = channels.get(&id) else {
-            // Deleted during the lockdown.
-            data.db.remove_lock(id).await?;
-            continue;
-        };
-        match unlock_channel(ctx.serenity_context(), data, channel).await {
-            Ok(_) => unlocked += 1,
-            Err(err) => {
-                warn!(?err, channel = %id, "failed to unlock a channel");
-                failed += 1;
-            }
-        }
-    }
+    let (unlocked, failed) = unlock_all(ctx.serenity_context(), data).await?;
     let embed = modlog::entry(ctx.author().id, "Lockdown ended", GREEN)
         .field("Unlocked", unlocked.to_string(), true)
         .field("Failed", failed.to_string(), true);

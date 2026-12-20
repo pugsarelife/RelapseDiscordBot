@@ -13,12 +13,14 @@ base64 = "0.23.1"
 dotenvy = "0.15.7"
 jiff = "1.1.1"
 poise = "0.7.1"
+regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sqlx = { version = "0.9.1", default-features = false, features = ["derive", "macros", "migrate", "runtime-tokio", "sqlite"] }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "multipart", "tokio", "ws"] }

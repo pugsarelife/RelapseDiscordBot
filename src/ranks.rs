@@ -28,26 +28,34 @@ pub struct Standing {
 
 impl Standing {
     pub fn of(guild: &serenity::Guild, settings: &Settings, member: &serenity::Member) -> Self {
-        let has = |key| settings.roles(key).iter().any(|r| member.roles.contains(r));
-        let is_admin = guild.roles.values().any(|role| {
-            (member.roles.contains(&role.id) || role.id.get() == guild.id.get())
-                && role.permissions.administrator()
-        });
-        let rank = if member.user.id == guild.owner_id {
-            Rank::Owner
-        } else if is_admin {
-            Rank::Admin
-        } else if has(SENIORS) {
-            Rank::Senior
-        } else if has(MODERATORS) {
-            Rank::Moderator
-        } else {
-            Rank::Member
-        };
         Self {
-            rank,
+            rank: rank(guild, settings, member.user.id, &member.roles),
             height: height(guild, member),
         }
+    }
+}
+
+pub fn rank(
+    guild: &serenity::Guild,
+    settings: &Settings,
+    user: serenity::UserId,
+    roles: &[serenity::RoleId],
+) -> Rank {
+    let has = |key| settings.roles(key).iter().any(|r| roles.contains(r));
+    let is_admin = guild.roles.values().any(|role| {
+        (roles.contains(&role.id) || role.id.get() == guild.id.get())
+            && role.permissions.administrator()
+    });
+    if user == guild.owner_id {
+        Rank::Owner
+    } else if is_admin {
+        Rank::Admin
+    } else if has(SENIORS) {
+        Rank::Senior
+    } else if has(MODERATORS) {
+        Rank::Moderator
+    } else {
+        Rank::Member
     }
 }
 

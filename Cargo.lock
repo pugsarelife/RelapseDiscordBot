@@ -1731,12 +1731,14 @@ dependencies = [
  "dotenvy",
  "jiff",
  "poise",
+ "regex",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
 ]
 
 [[package]]

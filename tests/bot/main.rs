@@ -3,6 +3,7 @@
 mod channels;
 mod discord;
 mod moderation;
+mod security;
 mod setup;
 mod ticket_staff;
 mod tickets;
@@ -62,6 +63,7 @@ async fn every_command_is_tested() {
         include_str!("main.rs"),
         include_str!("channels.rs"),
         include_str!("moderation.rs"),
+        include_str!("security.rs"),
         include_str!("setup.rs"),
         include_str!("ticket_staff.rs"),
         include_str!("tickets.rs"),

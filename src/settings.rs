@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use poise::serenity_prelude::{ChannelId, RoleId};
+use poise::serenity_prelude::{ChannelId, RoleId, UserId};
 
 pub const MOD_LOG: &str = "mod_log_channel";
 pub const MODERATORS: &str = "moderator_roles";
@@ -24,6 +24,10 @@ impl Settings {
     }
 
     pub fn roles(&self, key: &str) -> Vec<RoleId> {
+        self.text(key).map(parse_ids).unwrap_or_default()
+    }
+
+    pub fn users(&self, key: &str) -> Vec<UserId> {
         self.text(key).map(parse_ids).unwrap_or_default()
     }
 

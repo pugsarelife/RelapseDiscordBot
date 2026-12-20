@@ -3,6 +3,7 @@ use poise::serenity_prelude as serenity;
 use super::action::{Action, NO_REASON};
 use super::enforce::{Order, audit_reason, authorize_member, fetch_member};
 use super::restrict::{Restriction, manageable_roles};
+use crate::db::Punishment;
 use crate::modlog::{self, BLUE};
 use crate::notice::notice;
 use crate::ranks::{admin, moderator, senior};
@@ -171,6 +172,88 @@ pub async fn kick(
         .await
 }
 
+/// The staff roles from `/setup`, and every role with any of the given permissions.
+pub async fn staff_roles(
+    ctx: &serenity::Context,
+    data: &Data,
+    permissions: serenity::Permissions,
+) -> Result<Vec<serenity::RoleId>, Error> {
+    let settings = data.db.settings().await?;
+    let mut staff = [settings.roles(MODERATORS), settings.roles(SENIORS)].concat();
+    if let Some(guild) = ctx.cache.guild(data.guild_id) {
+        let powerful = guild
+            .roles
+            .values()
+            .filter(|role| role.permissions.intersects(permissions));
+        staff.extend(powerful.map(|role| role.id));
+    }
+    Ok(staff)
+}
+
+/// Roles that are about to be taken from a member.
+pub struct Strip {
+    user: serenity::UserId,
+    staff: Vec<serenity::RoleId>,
+    kept: Vec<serenity::RoleId>,
+    jail: Option<Punishment>,
+}
+
+impl Strip {
+    /// The caller must hold the `punishing` lock until it's applied.
+    pub async fn new(
+        ctx: &serenity::Context,
+        data: &Data,
+        member: &serenity::Member,
+        staff: Vec<serenity::RoleId>,
+    ) -> Result<Self, Error> {
+        let manageable = manageable_roles(ctx, data).await?;
+        let (taken, kept): (Vec<_>, Vec<_>) = member
+            .roles
+            .iter()
+            .copied()
+            .partition(|role| staff.contains(role) && manageable.contains(role));
+        // Roles saved by a jail count too, or they'd come back when it ends.
+        let jail = data
+            .db
+            .active(member.user.id, Restriction::Jail.kind())
+            .await?
+            .filter(|jail| {
+                parse_ids(&jail.data)
+                    .iter()
+                    .any(|role| staff.contains(role))
+            });
+        if taken.is_empty() && jail.is_none() {
+            return Err(notice("That member has no staff roles I can remove."));
+        }
+        Ok(Self {
+            user: member.user.id,
+            staff,
+            kept,
+            jail,
+        })
+    }
+
+    pub async fn apply(
+        self,
+        ctx: &serenity::Context,
+        data: &Data,
+        audit: &str,
+    ) -> Result<(), Error> {
+        let edit = serenity::EditMember::new()
+            .roles(self.kept)
+            .audit_log_reason(audit);
+        data.guild_id.edit_member(ctx, self.user, edit).await?;
+        if let Some(jail) = self.jail {
+            let mut saved: Vec<serenity::RoleId> = parse_ids(&jail.data);
+            saved.retain(|role| !self.staff.contains(role));
+            data.db
+                .start(self.user, &jail.kind, jail.ends_at, &join_ids(&saved))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Take away a member's staff roles and any role with Administrator
 #[poise::command(slash_command, guild_only, ephemeral, check = "admin")]
 pub async fn stripstaff(
@@ -184,34 +267,9 @@ pub async fn stripstaff(
     let data = ctx.data();
     let _guard = data.punishing.lock().await;
     let target = authorize_member(ctx, &member, true).await?;
-    let settings = data.db.settings().await?;
-    let mut staff = [settings.roles(MODERATORS), settings.roles(SENIORS)].concat();
-    if let Some(guild) = ctx.guild() {
-        let admins = guild
-            .roles
-            .values()
-            .filter(|r| r.permissions.administrator());
-        staff.extend(admins.map(|role| role.id));
-    }
-    let manageable = manageable_roles(ctx.serenity_context(), data).await?;
-    let (taken, kept): (Vec<_>, Vec<_>) = target
-        .roles
-        .iter()
-        .copied()
-        .partition(|role| staff.contains(role) && manageable.contains(role));
-    // Roles saved by a jail count too, or they'd come back when it ends.
-    let jail = data
-        .db
-        .active(member.id, Restriction::Jail.kind())
-        .await?
-        .filter(|jail| {
-            parse_ids(&jail.data)
-                .iter()
-                .any(|role| staff.contains(role))
-        });
-    if taken.is_empty() && jail.is_none() {
-        return Err(notice("That member has no staff roles I can remove."));
-    }
+    let discord = ctx.serenity_context();
+    let staff = staff_roles(discord, data, serenity::Permissions::ADMINISTRATOR).await?;
+    let strip = Strip::new(discord, data, &target, staff).await?;
 
     let reason = reason.as_deref().unwrap_or(NO_REASON);
     let audit = audit_reason(ctx, reason);
@@ -223,20 +281,7 @@ pub async fn stripstaff(
         silent: false,
     };
     order
-        .carry_out(ctx, async {
-            let edit = serenity::EditMember::new()
-                .roles(kept)
-                .audit_log_reason(&audit);
-            data.guild_id.edit_member(ctx, member.id, edit).await?;
-            if let Some(jail) = jail {
-                let mut saved: Vec<serenity::RoleId> = parse_ids(&jail.data);
-                saved.retain(|role| !staff.contains(role));
-                data.db
-                    .start(member.id, &jail.kind, jail.ends_at, &join_ids(&saved))
-                    .await?;
-            }
-            Ok(())
-        })
+        .carry_out(ctx, strip.apply(discord, data, &audit))
         .await
 }
 

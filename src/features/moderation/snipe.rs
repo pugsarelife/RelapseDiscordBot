@@ -4,6 +4,7 @@ use std::sync::{Mutex, PoisonError};
 use poise::serenity_prelude as serenity;
 use serenity::ChannelId;
 
+use crate::features::security;
 use crate::modlog::BLUE;
 use crate::notice::notice;
 use crate::ranks::moderator;
@@ -58,28 +59,35 @@ fn contents(message: &serenity::Message) -> String {
     parts.join("\n")
 }
 
-pub fn on_delete(
+pub async fn on_delete(
     ctx: &serenity::Context,
     data: &Data,
     channel: ChannelId,
     id: serenity::MessageId,
-) {
-    if let Some(message) = ctx.cache.message(channel, id)
+) -> Result<(), Error> {
+    let message = ctx.cache.message(channel, id).map(|m| m.clone());
+    if let Some(message) = message
         && !message.author.bot
+        && !security::hides(data, &message).await?
     {
         let text = contents(&message);
         data.snipes
             .save(channel, SnipeType::Deleted, message.author.id, text);
     }
+    Ok(())
 }
 
-pub fn on_edit(data: &Data, old: &serenity::Message, new: &serenity::MessageUpdateEvent) {
+pub async fn on_edit(
+    data: &Data,
+    old: &serenity::Message,
+    new: &serenity::MessageUpdateEvent,
+) -> Result<(), Error> {
     // Discord also sends this when it adds a link preview, which isn't an edit.
     let edited = new
         .content
         .as_ref()
         .is_some_and(|text| *text != old.content);
-    if edited && !old.author.bot {
+    if edited && !old.author.bot && !security::hides(data, old).await? {
         data.snipes.save(
             old.channel_id,
             SnipeType::Edited,
@@ -87,6 +95,7 @@ pub fn on_edit(data: &Data, old: &serenity::Message, new: &serenity::MessageUpda
             contents(old),
         );
     }
+    Ok(())
 }
 
 pub fn on_reaction_remove(data: &Data, reaction: &serenity::Reaction) {
@@ -108,6 +117,11 @@ pub async fn snipe(
     #[rename = "type"]
     kind: Option<SnipeType>,
 ) -> Result<(), Error> {
+    if !security::can_snipe(ctx.data()).await? {
+        return Err(notice(
+            "An administrator turned this off in `/filter config`.",
+        ));
+    }
     let kind = kind.unwrap_or(SnipeType::Deleted);
     let snipe = ctx
         .data()

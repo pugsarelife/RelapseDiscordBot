@@ -4,12 +4,12 @@ use serenity::{CreateEmbed, GuildChannel, Member, Role, RoleId, User, UserId};
 use super::access::Part;
 use super::actions::{Act, is_section};
 use super::desk::Desk;
-use super::press::View;
 use super::schema::Kind;
 use super::store::{Config, Ticket, mark, marked};
 use super::{hours, menu, stats, transcript};
 use crate::modlog::BLUE;
 use crate::notice::notice;
+use crate::press::View;
 use crate::ranks::{Rank, admin};
 use crate::{Context, Error, duration};
 

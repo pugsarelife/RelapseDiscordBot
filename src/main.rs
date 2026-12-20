@@ -5,6 +5,7 @@ mod duration;
 mod features;
 mod modlog;
 mod notice;
+mod press;
 mod ranks;
 mod renames;
 mod settings;
@@ -30,6 +31,7 @@ struct Shared {
     snipes: features::Snipes,
     renames: renames::Renames,
     tickets: features::TicketState,
+    security: features::SecurityState,
 }
 
 /// State shared by every command and event.
@@ -85,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
                     snipes: features::Snipes::default(),
                     renames: renames::Renames::default(),
                     tickets: features::TicketState::default(),
+                    security: features::SecurityState::default(),
                 });
                 tokio::spawn(features::end_expired_punishments(ctx.clone(), data.clone()));
                 tokio::spawn(features::run_scheduled_nukes(ctx.clone(), data.clone()));
