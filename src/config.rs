@@ -5,6 +5,8 @@ use anyhow::Context as _;
 pub struct Config {
     pub token: String,
     pub guild_id: NonZeroU64,
+    /// Where to send requests instead of Discord. Only the tests set this.
+    pub api_url: Option<String>,
 }
 
 impl Config {
@@ -25,6 +27,7 @@ impl Config {
             guild_id: required("GUILD_ID")?
                 .parse()
                 .context("GUILD_ID is not a valid server ID")?,
+            api_url: required("DISCORD_API_URL").ok(),
         })
     }
 }
@@ -46,6 +49,7 @@ mod tests {
         let config = load(" token ", "123").unwrap();
         assert_eq!(config.token, "token");
         assert_eq!(config.guild_id.get(), 123);
+        assert_eq!(config.api_url, None);
     }
 
     #[test]

@@ -104,7 +104,12 @@ async fn main() -> anyhow::Result<()> {
     // Needed by /snipe, since Discord doesn't say what a deleted message said.
     cache.max_messages = 200;
 
-    serenity::ClientBuilder::new(&config.token, intents)
+    let mut http = serenity::HttpBuilder::new(&config.token);
+    if let Some(url) = config.api_url {
+        http = http.proxy(url).ratelimiter_disabled(true);
+    }
+
+    serenity::ClientBuilder::new_with_http(http.build(), intents)
         .cache_settings(cache)
         .framework(framework)
         .await
