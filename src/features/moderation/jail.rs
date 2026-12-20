@@ -135,7 +135,11 @@ async fn jail_role(ctx: Context<'_>) -> Result<RoleId, Error> {
 
 /// The roles the bot is allowed to give and take.
 async fn manageable_roles(ctx: Context<'_>) -> Result<Vec<RoleId>, Error> {
-    let bot = ctx.data().guild_id.current_user_member(ctx.http()).await?;
+    let bot = ctx
+        .data()
+        .guild_id
+        .member(ctx, ctx.framework().bot_id())
+        .await?;
     let guild = ctx
         .guild()
         .ok_or_else(|| notice("I'm still starting up. Try again in a moment."))?;

@@ -130,7 +130,7 @@ pub async fn authorize(
     };
     let actor = author_standing(ctx).await?;
     let settings = ctx.data().db.settings().await?;
-    let bot = guild_id.current_user_member(ctx.http()).await?;
+    let bot = guild_id.member(ctx, ctx.framework().bot_id()).await?;
     {
         let guild = ctx
             .guild()
