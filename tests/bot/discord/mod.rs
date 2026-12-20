@@ -7,13 +7,15 @@
 mod rules;
 mod server;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, Connection};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const SERVER: u64 = 1000;
@@ -35,27 +37,47 @@ pub const TICKETS: u64 = 5001;
 pub const HELP: u64 = 5002;
 pub const LOG: u64 = 5003;
 pub const ARCHIVE: u64 = 5004;
+/// Two voice channels.
+pub const TALK: u64 = 5005;
+pub const VOICE: u64 = 5006;
 
 pub const VIEW: u64 = 1 << 10;
 pub const SEND: u64 = 1 << 11;
+pub const REACT: u64 = 1 << 6;
+pub const ATTACH: u64 = 1 << 15;
 const ADMINISTRATOR: u64 = 1 << 3;
 const MANAGE_THREADS: u64 = 1 << 34;
 
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(40);
+/// Some commands start listening for clicks only after they've read their own message back,
+/// which takes a person longer to react to than it takes a test.
+const REACTION: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 struct State {
+    url: String,
     last_id: u64,
     channels: BTreeMap<u64, Value>,
+    /// Everyone, including people who left.
+    users: BTreeMap<u64, Value>,
     members: BTreeMap<u64, Value>,
+    bans: BTreeMap<u64, Value>,
+    /// The voice channel people are in.
+    voice: BTreeMap<u64, u64>,
     roles: Vec<Value>,
     messages: BTreeMap<u64, Value>,
     /// Who can see a private answer, by message.
     private: HashMap<u64, u64>,
+    /// Answers the bot has read back.
+    read: HashSet<u64>,
     thread_members: HashMap<u64, Vec<u64>>,
     commands: Vec<Value>,
     interactions: HashMap<String, Interaction>,
     files: HashMap<String, Vec<u8>>,
+    /// Files chosen in a command, by ID.
+    uploads: HashMap<u64, Value>,
+    /// How often the bot changed a channel's name or topic.
+    renames: HashMap<u64, u64>,
     dms_off: Vec<u64>,
     gateway: Option<UnboundedSender<Value>>,
     problems: Vec<String>,
@@ -71,6 +93,7 @@ struct Interaction {
     source: Option<u64>,
     /// The kind of answer Discord was given first.
     answered: Option<u64>,
+    is_private: bool,
     original: Option<u64>,
     /// What the person sees now.
     shown: Option<Value>,
@@ -104,7 +127,13 @@ impl State {
     }
 
     fn user(&self, id: u64) -> Value {
-        self.members[&id]["user"].clone()
+        self.users[&id].clone()
+    }
+
+    fn tell_member(&self, person: u64) {
+        let mut event = self.members[&person].clone();
+        event["guild_id"] = SERVER.to_string().into();
+        self.emit("GUILD_MEMBER_UPDATE", event);
     }
 
     fn role_ids(&self, person: u64) -> Vec<u64> {
@@ -124,8 +153,11 @@ impl State {
             return u64::MAX;
         }
         let place = &self.channels[&channel];
-        if place["type"] == 12 {
+        if is_thread(place) {
             let parent = self.permissions(person, number(&place["parent_id"]));
+            if place["type"] == 11 {
+                return parent;
+            }
             let is_in = self.thread_members[&channel].contains(&person);
             return match parent & VIEW != 0 && (is_in || parent & MANAGE_THREADS != 0) {
                 true => parent,
@@ -174,6 +206,10 @@ pub fn number(value: &Value) -> u64 {
 
 pub fn id(value: &Value) -> u64 {
     number(&value["id"])
+}
+
+fn is_thread(channel: &Value) -> bool {
+    channel["type"] == 11 || channel["type"] == 12
 }
 
 /// Everything written on a message, with its embeds.
@@ -262,9 +298,18 @@ impl Discord {
     }
 
     async fn until<T>(&self, what: &str, check: impl Fn(&State) -> Option<T>) -> T {
+        self.poll(what, || check(&self.state())).await
+    }
+
+    /// Waits for something the bot does by itself.
+    pub async fn wait(&self, what: &str, check: impl Fn(&Self) -> bool) {
+        self.poll(what, || check(self).then_some(())).await;
+    }
+
+    async fn poll<T>(&self, what: &str, check: impl Fn() -> Option<T>) -> T {
         let started = Instant::now();
         loop {
-            if let Some(found) = check(&self.state()) {
+            if let Some(found) = check() {
                 return found;
             }
             if started.elapsed() > PATIENCE {
@@ -287,6 +332,32 @@ impl Discord {
             found.map(|(_, message)| message.clone())
         })
         .await
+    }
+
+    /// The newest message in a channel that passes a check.
+    pub fn latest(&self, channel: u64, check: impl Fn(&Value) -> bool) -> Value {
+        let state = self.state();
+        let mut all = state.messages.values().rev();
+        let found = all.find(|m| number(&m["channel_id"]) == channel && check(m));
+        found.expect("no such message").clone()
+    }
+
+    /// How many messages a channel has.
+    pub fn count(&self, channel: u64) -> usize {
+        let state = self.state();
+        let all = state.messages.values();
+        all.filter(|m| number(&m["channel_id"]) == channel).count()
+    }
+
+    /// The text of everything that can be picked in a menu.
+    pub fn choices(&self, message: &Value, menu: &str) -> Vec<String> {
+        let mut menus = parts(message).filter(|part| part["placeholder"] == menu);
+        let options = menus.next().expect("no such menu")["options"].as_array();
+        let labels = options
+            .unwrap()
+            .iter()
+            .map(|o| o["label"].as_str().unwrap());
+        labels.map(str::to_owned).collect()
     }
 
     /// Waits for a direct message from the bot.
@@ -332,20 +403,236 @@ impl Discord {
     }
 
     /// Writes a message.
-    pub fn say(&self, person: u64, channel: u64, words: &str) {
+    pub fn say(&self, person: u64, channel: u64, words: &str) -> Value {
         let mut state = self.state();
         let can = state.permissions(person, channel);
         assert!(can & VIEW != 0 && can & SEND != 0, "they can't write there");
         let payload = json!({ "content": words });
-        server::post(&mut state, channel, person, &payload, Vec::new());
+        server::post(&mut state, channel, person, &payload, Vec::new())
+    }
+
+    /// Changes a message someone wrote earlier.
+    pub fn rewrite(&self, message: &Value, words: &str) {
+        let payload = json!({ "content": words });
+        server::edit(&mut self.state(), id(message), &payload, Vec::new()).unwrap();
+    }
+
+    pub fn erase(&self, message: &Value) {
+        server::remove(&mut self.state(), id(message)).unwrap();
+    }
+
+    /// Makes a message look older than it is.
+    pub fn backdate(&self, message: &Value, days: i64) {
+        let sent = jiff::Timestamp::now().as_second() - days * 24 * 60 * 60;
+        let sent = jiff::Timestamp::from_second(sent).unwrap().to_string();
+        let mut state = self.state();
+        state.messages.get_mut(&id(message)).unwrap()["timestamp"] = sent.into();
+    }
+
+    pub fn react(&self, message: &Value, emoji: &str) {
+        let mut state = self.state();
+        server::react(state.messages.get_mut(&id(message)).unwrap(), emoji);
+    }
+
+    /// Takes a reaction off a message again.
+    pub fn unreact(&self, person: u64, message: &Value, emoji: &str) {
+        let mut state = self.state();
+        let found = state.messages.get_mut(&id(message)).unwrap();
+        let reactions = found["reactions"].as_array_mut().unwrap();
+        reactions.retain(|reaction| reaction["emoji"]["name"] != emoji);
+        let event = json!({
+            "user_id": person.to_string(), "channel_id": message["channel_id"],
+            "message_id": message["id"], "guild_id": SERVER.to_string(), "type": 0,
+            "emoji": { "id": null, "name": emoji }, "burst": false,
+        });
+        state.emit("MESSAGE_REACTION_REMOVE", event);
+    }
+
+    /// The link people get with "Copy message link".
+    pub fn link(&self, message: &Value) -> Value {
+        let (channel, message) = (number(&message["channel_id"]), id(message));
+        format!("https://discord.com/channels/{SERVER}/{channel}/{message}").into()
     }
 
     pub fn leave(&self, person: u64) {
+        server::remove_member(&mut self.state(), person);
+    }
+
+    /// Joins without any roles or nickname, like everyone does.
+    pub fn join(&self, person: u64) {
         let mut state = self.state();
-        let user = state.user(person);
-        state.members.remove(&person);
-        let event = json!({ "guild_id": SERVER.to_string(), "user": user });
-        state.emit("GUILD_MEMBER_REMOVE", event);
+        let member = json!({
+            "user": state.user(person), "roles": [], "joined_at": "2026-01-01T00:00:00Z",
+            "deaf": false, "mute": false, "flags": 0, "nick": null,
+        });
+        state.members.insert(person, member.clone());
+        let mut event = member;
+        event["guild_id"] = SERVER.to_string().into();
+        state.emit("GUILD_MEMBER_ADD", event);
+    }
+
+    /// Someone changes their own nickname.
+    pub fn rename(&self, person: u64, name: &str) {
+        let mut state = self.state();
+        state.members.get_mut(&person).unwrap()["nick"] = name.into();
+        state.tell_member(person);
+    }
+
+    /// Gives someone exactly these roles by hand.
+    pub fn set_roles(&self, person: u64, roles: &[u64]) {
+        let roles: Vec<_> = roles.iter().map(u64::to_string).collect();
+        let mut state = self.state();
+        state.members.get_mut(&person).unwrap()["roles"] = json!(roles);
+        state.tell_member(person);
+    }
+
+    /// `None` if they aren't in the server.
+    pub fn member(&self, person: u64) -> Option<Value> {
+        self.state().members.get(&person).cloned()
+    }
+
+    pub fn has_role(&self, person: u64, name: &str) -> bool {
+        let state = self.state();
+        let mut roles = state.roles.iter().filter(|role| role["name"] == name);
+        roles.any(|role| state.role_ids(person).contains(&id(role)))
+    }
+
+    pub fn is_banned(&self, person: u64) -> bool {
+        self.state().bans.contains_key(&person)
+    }
+
+    /// Lifts a ban in Discord itself, without the bot.
+    pub fn unban(&self, person: u64) {
+        server::lift_ban(&mut self.state(), person).unwrap();
+    }
+
+    pub fn join_voice(&self, person: u64, channel: u64) {
+        let mut state = self.state();
+        state.voice.insert(person, channel);
+        state.emit("VOICE_STATE_UPDATE", server::voice(person, Some(channel)));
+    }
+
+    pub fn in_voice(&self, person: u64) -> Option<u64> {
+        self.state().voice.get(&person).copied()
+    }
+
+    /// Makes a channel by hand.
+    pub fn add_channel(&self, name: &str) -> u64 {
+        id(&server::add_channel(
+            &mut self.state(),
+            &json!({ "name": name }),
+        ))
+    }
+
+    /// Deletes a channel by hand.
+    pub fn remove_channel(&self, channel: u64) {
+        server::remove_channel(&mut self.state(), channel);
+    }
+
+    /// Drags a channel into another category.
+    pub fn move_channel(&self, channel: u64, category: u64) {
+        let mut state = self.state();
+        let found = state.channels.get_mut(&channel).unwrap();
+        found["parent_id"] = category.to_string().into();
+        let event = found.clone();
+        state.emit("CHANNEL_UPDATE", event);
+    }
+
+    /// Bans people who were never here.
+    pub fn ban_strangers(&self, count: u64) {
+        let mut state = self.state();
+        for person in 10_000..10_000 + count {
+            let user = json!({
+                "id": person.to_string(), "username": format!("stranger{person}"),
+                "discriminator": "0", "global_name": null, "avatar": null, "bot": false,
+            });
+            state.users.insert(person, user.clone());
+            let ban = json!({ "reason": null, "user": user });
+            state.bans.insert(person, ban);
+        }
+    }
+
+    pub fn bans(&self) -> usize {
+        self.state().bans.len()
+    }
+
+    pub fn find_channel(&self, name: &str) -> Option<u64> {
+        let state = self.state();
+        let mut all = state.channels.iter();
+        all.find(|(_, channel)| channel["name"] == name)
+            .map(|(id, _)| *id)
+    }
+
+    /// Starts a public thread.
+    pub fn add_thread(&self, person: u64, channel: u64, name: &str) -> u64 {
+        let body = json!({ "type": 11, "name": name, "auto_archive_duration": 1440 });
+        id(&server::add_thread(
+            &mut self.state(),
+            channel,
+            person,
+            &body,
+        ))
+    }
+
+    /// Closes a thread, as Discord does by itself after a while.
+    pub fn archive(&self, thread: u64) {
+        let mut state = self.state();
+        let found = state.channels.get_mut(&thread).unwrap();
+        found["thread_metadata"]["archived"] = true.into();
+        let event = found.clone();
+        state.emit("THREAD_UPDATE", event);
+    }
+
+    pub fn is_in_thread(&self, person: u64, thread: u64) -> bool {
+        self.state().thread_members[&thread].contains(&person)
+    }
+
+    /// Chooses a file for a command's option.
+    pub fn choose_file(&self, name: &str, bytes: &[u8]) -> Value {
+        let mut state = self.state();
+        let files = vec![(name.to_owned(), bytes.to_vec())];
+        let file = server::upload(&mut state, files).remove(0);
+        state.uploads.insert(id(&file), file.clone());
+        file["id"].clone()
+    }
+
+    /// Changes the bot's database, to make time pass. Waits until there's something to change.
+    pub async fn sql(&self, query: &'static str) {
+        let file = self.folder.join(format!("relapse-{SERVER}.db"));
+        let options = SqliteConnectOptions::new().filename(file);
+        let mut db = options.connect().await.unwrap();
+        let started = Instant::now();
+        while sqlx::query(query)
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected()
+            == 0
+        {
+            assert!(started.elapsed() < PATIENCE, "nothing changed: {query}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        db.close().await.unwrap();
+    }
+
+    /// The full name of every command, like `tickets notes add`.
+    pub fn commands(&self) -> Vec<String> {
+        fn add(all: &mut Vec<String>, path: &str, command: &Value) {
+            let path = format!("{path} {}", command["name"].as_str().unwrap());
+            let inside = command["options"].as_array().into_iter().flatten();
+            let inside: Vec<_> = inside.filter(|o| number(&o["type"]) <= 2).collect();
+            if inside.is_empty() {
+                all.push(path.trim().to_owned());
+            }
+            for command in inside {
+                add(all, &path, command);
+            }
+        }
+        let mut all = Vec::new();
+        for command in &self.state().commands {
+            add(&mut all, "", command);
+        }
+        all
     }
 
     /// Clicks a button by its text.
@@ -425,7 +712,8 @@ impl Discord {
         self.act(person, 5, data, source, channel).await
     }
 
-    /// Runs a command, like `tickets close`.
+    /// Runs a command, like `tickets close`. Members, roles and channels are given by ID, and
+    /// choices by their name.
     pub async fn run(
         &self,
         person: u64,
@@ -476,7 +764,22 @@ impl Discord {
             let option = option.unwrap_or_else(|| panic!("/{path} has no {name}"));
             let kind = number(&option["type"]);
             let mut value = value.clone();
-            if (6..=8).contains(&kind) {
+            if let Some(choices) = option["choices"].as_array().filter(|c| !c.is_empty()) {
+                let choice = choices.iter().find(|choice| choice["name"] == value);
+                value =
+                    choice.unwrap_or_else(|| panic!("no {value} in {choices:?}"))["value"].clone();
+            }
+            if let Some(types) = option["channel_types"].as_array().filter(|t| !t.is_empty()) {
+                let picked = &state.channels[&number(&value)]["type"];
+                assert!(
+                    types.contains(picked),
+                    "/{path} doesn't take that kind of channel"
+                );
+            }
+            let length = value.as_str().map_or(0, |text| text.chars().count()) as u64;
+            let max = option["max_length"].as_u64().unwrap_or(6000);
+            assert!(length <= max, "{name} is over {max} characters");
+            if (6..=8).contains(&kind) || kind == 11 {
                 entities.push((kind, number(&value)));
                 value = number(&value).to_string().into();
             }
@@ -515,6 +818,17 @@ impl Discord {
         source: Option<&Value>,
         channel: u64,
     ) -> Value {
+        let custom_id = data["custom_id"].as_str().unwrap_or_default();
+        // Ticket buttons always work. The others belong to a command that's still running.
+        if matches!(kind, 3 | 5) && !custom_id.starts_with("t:") {
+            if let Some(message) = source {
+                self.until("the bot listens for clicks", |state| {
+                    state.read.contains(&id(message)).then_some(())
+                })
+                .await;
+            }
+            tokio::time::sleep(REACTION).await;
+        }
         let token = {
             let mut state = self.state();
             let channel = source.map_or(channel, |message| number(&message["channel_id"]));
@@ -559,6 +873,7 @@ impl Discord {
                 is_form: kind == 5,
                 source: source.map(id),
                 answered: None,
+                is_private: false,
                 original: None,
                 shown: None,
             };
@@ -579,18 +894,21 @@ fn dm_channel(state: &State, person: u64) -> Option<u64> {
     found.map(|(id, _)| *id)
 }
 
-/// Details of the members (6), channels (7) and roles (8) in an answer.
+/// Details of the members (6), channels (7), roles (8) and files (11) in an answer.
 fn resolve(state: &State, all: impl IntoIterator<Item = (u64, u64)>) -> Value {
-    let mut out = json!({ "users": {}, "members": {}, "roles": {}, "channels": {} });
+    let mut out =
+        json!({ "users": {}, "members": {}, "roles": {}, "channels": {}, "attachments": {} });
     for (kind, id_) in all {
         let key = id_.to_string();
         match kind {
             6 => {
-                let mut member = state.members[&id_].clone();
-                out["users"][&key] = member["user"].take();
-                member.as_object_mut().unwrap().remove("user");
-                out["members"][&key] = member;
+                out["users"][&key] = state.user(id_);
+                if let Some(mut member) = state.members.get(&id_).cloned() {
+                    member.as_object_mut().unwrap().remove("user");
+                    out["members"][&key] = member;
+                }
             }
+            11 => out["attachments"][&key] = state.uploads[&id_].clone(),
             8 => {
                 let role = state.roles.iter().find(|role| id(role) == id_);
                 out["roles"][&key] = role.expect("no such role").clone();

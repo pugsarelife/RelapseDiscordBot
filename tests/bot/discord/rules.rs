@@ -45,6 +45,9 @@ pub fn message(message: &Value) -> Check {
             return Err("an embed is too long".into());
         }
     }
+    if message["poll"].is_object() {
+        poll(&message["poll"])?;
+    }
     let rows = list(&message["components"]);
     count("rows", rows, 0, 5)?;
     let mut ids = HashSet::new();
@@ -75,11 +78,25 @@ pub fn message(message: &Value) -> Check {
 /// A new message needs something in it.
 pub fn not_empty(message: &Value, files: usize) -> Check {
     let has_text = !super::text(message).trim().is_empty();
-    if has_text || files > 0 || !list(&message["components"]).is_empty() {
+    let has_poll = message["poll"].is_object();
+    if has_text || has_poll || files > 0 || !list(&message["components"]).is_empty() {
         Ok(())
     } else {
         Err("an empty message".into())
     }
+}
+
+fn poll(poll: &Value) -> Check {
+    size("poll question", &poll["question"]["text"], 1, 300)?;
+    let answers = list(&poll["answers"]);
+    count("poll answers", answers, 1, 10)?;
+    for answer in answers {
+        size("poll answer", &answer["poll_media"]["text"], 1, 55)?;
+    }
+    if !(1..=768).contains(&super::number(&poll["duration"])) {
+        return Err(format!("a poll can take 1 to 768 hours: {poll}"));
+    }
+    Ok(())
 }
 
 fn button(button: &Value) -> Check {

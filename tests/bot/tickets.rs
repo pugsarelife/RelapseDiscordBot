@@ -1,15 +1,14 @@
 //! Tickets from start to end, the way people use them.
 
-mod discord;
-
-use discord::*;
 use serde_json::{Value, json};
 
+use crate::discord::*;
+
 /// A page of the editor, a setting on it and its new value.
-type Change<'a> = (&'a str, &'a str, &'a str);
+pub type Change<'a> = (&'a str, &'a str, &'a str);
 
 /// Opens a page of the editor and changes a setting. Returns the page.
-async fn change(d: &Discord, card: &Value, page: &str, setting: &str, value: &str) -> Value {
+pub async fn change(d: &Discord, card: &Value, page: &str, setting: &str, value: &str) -> Value {
     let mut card = card.clone();
     if !page.is_empty() {
         card = d.pick(OWNER, &card, "Page", &[page]).await;
@@ -27,7 +26,7 @@ async fn change(d: &Discord, card: &Value, page: &str, setting: &str, value: &st
 }
 
 /// Makes a panel in #help, with the settings of its options. Returns the posted panel.
-async fn panel(d: &Discord, style: &str, options: &[(&str, &[Change<'_>])]) -> Value {
+pub async fn panel(d: &Discord, style: &str, options: &[(&str, &[Change<'_>])]) -> Value {
     let menu = d.run(OWNER, HELP, "tickets menu", &[]).await;
     let form = d.click(OWNER, &menu, "New panel").await;
     let panel = d.submit(OWNER, &form, &[("Name", "Help")]).await;
@@ -54,7 +53,7 @@ async fn panel(d: &Discord, style: &str, options: &[(&str, &[Change<'_>])]) -> V
 }
 
 /// The ticket channel in an answer like "Your ticket is open: <#123>".
-fn opened(answer: &Value) -> u64 {
+pub fn opened(answer: &Value) -> u64 {
     let text = text(answer);
     let id = text
         .split("<#")

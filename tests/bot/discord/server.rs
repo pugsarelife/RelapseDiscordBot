@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{
-    ADMINISTRATOR, ARCHIVE, BOT, HELP, HELPERS, LOG, MAYA, NOAH, OWNER, SAM, SEND, SERVER, SUPPORT,
-    State, TESS, TICKETS, VIEW, id, number, rules,
+    ADMINISTRATOR, ARCHIVE, ATTACH, BOT, HELP, HELPERS, LOG, MAYA, NOAH, OWNER, REACT, SAM, SEND,
+    SERVER, SUPPORT, State, TALK, TESS, TICKETS, VIEW, VOICE, id, is_thread, number, rules,
 };
 
 type Shared = Arc<Mutex<State>>;
@@ -38,7 +38,7 @@ pub fn new_state() -> State {
         })
     };
     state.roles = vec![
-        role(SERVER, "@everyone", VIEW | SEND, 0),
+        role(SERVER, "@everyone", VIEW | SEND | ATTACH | REACT, 0),
         role(HELPERS, "Helpers", 0, 1),
         role(SUPPORT, "Support", 0, 2),
         role(BOT, "Relapse", ADMINISTRATOR, 3),
@@ -58,8 +58,9 @@ pub fn new_state() -> State {
         });
         let member = json!({
             "user": user, "roles": roles, "joined_at": "2026-01-01T00:00:00Z",
-            "deaf": false, "mute": false, "flags": 0,
+            "deaf": false, "mute": false, "flags": 0, "nick": null,
         });
+        state.users.insert(id, member["user"].clone());
         state.members.insert(id, member);
     }
     for (id, name, kind) in [
@@ -67,6 +68,8 @@ pub fn new_state() -> State {
         (HELP, "help", 0),
         (LOG, "ticket-log", 0),
         (ARCHIVE, "Archive", 4),
+        (TALK, "Talk", 2),
+        (VOICE, "Voice", 2),
     ] {
         let channel = json!({
             "id": id.to_string(), "guild_id": SERVER.to_string(), "name": name, "type": kind,
@@ -80,6 +83,7 @@ pub fn new_state() -> State {
 pub async fn listen(state: Shared) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    state.lock().unwrap().url = format!("http://{address}");
     let gateway = state.clone();
     let app = Router::new()
         .route(
@@ -147,8 +151,13 @@ fn welcome(state: &State) {
         .channels
         .values()
         .filter(|channel| channel["type"] != 1)
-        .partition(|channel| channel["type"] == 12);
+        .partition(|channel| is_thread(channel));
     let members: Vec<_> = state.members.values().collect();
+    let voice: Vec<_> = state
+        .voice
+        .iter()
+        .map(|(p, c)| voice(*p, Some(*c)))
+        .collect();
     state.emit(
         "GUILD_CREATE",
         json!({
@@ -158,11 +167,21 @@ fn welcome(state: &State) {
             "mfa_level": 0, "system_channel_flags": 0, "premium_tier": 0,
             "preferred_locale": "en-US", "nsfw_level": 0, "stickers": [],
             "premium_progress_bar_enabled": false, "joined_at": "2026-01-01T00:00:00Z",
-            "large": false, "member_count": members.len(), "voice_states": [],
+            "large": false, "member_count": members.len(), "voice_states": voice,
             "members": members, "channels": channels, "threads": threads, "presences": [],
             "stage_instances": [], "guild_scheduled_events": [],
         }),
     );
+}
+
+/// Where someone is in voice.
+pub fn voice(person: u64, channel: Option<u64>) -> Value {
+    json!({
+        "guild_id": SERVER.to_string(), "user_id": person.to_string(),
+        "channel_id": channel.map(|id| id.to_string()), "session_id": "voice",
+        "deaf": false, "mute": false, "self_deaf": false, "self_mute": false,
+        "self_video": false, "suppress": false, "request_to_speak_timestamp": null,
+    })
 }
 
 async fn read(request: Request) -> (Value, Files) {
@@ -198,6 +217,9 @@ async fn answer(request: Request, state: Shared, gateway: String) -> Response {
         .filter_map(|pair| pair.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.parse().unwrap_or(0)))
         .collect();
+    let reason = request.headers().get("X-Audit-Log-Reason");
+    let reason = reason.map_or("", |reason| reason.to_str().unwrap());
+    let reason_length = decode(reason).chars().count();
     let (body, files) = read(request).await;
     let route = path.strip_prefix("/api/v10/").unwrap_or(&path);
     let route: Vec<_> = route.split('/').collect();
@@ -211,13 +233,21 @@ async fn answer(request: Request, state: Shared, gateway: String) -> Response {
         let body = json!({ "url": url, "shards": 1, "session_start_limit": limit });
         return body.to_string().into_response();
     }
+    if let ["", "uploads", ..] = route[..] {
+        let file = state.files.get(&format!("{}{path}", state.url));
+        return file.unwrap().clone().into_response();
+    }
+    if reason_length > 512 {
+        let why = format!("{method} {path}: the reason has {reason_length} characters");
+        state.problems.push(why);
+    }
     match handle(&mut state, &method, &route, &query, body, files) {
         Ok(Value::Null) => StatusCode::NO_CONTENT.into_response(),
         Ok(body) => body.to_string().into_response(),
         Err((status, code, why)) => {
-            // Missing things and closed DMs are normal, and so is trying to answer twice when
-            // the bot reports an error. The rest is the bot's mistake.
-            if status != 404 && ![50007, 40060].contains(&code) {
+            // Missing things, closed DMs and people who aren't in voice are normal, and so is
+            // trying to answer twice when the bot reports an error. The rest is the bot's mistake.
+            if status != 404 && ![50007, 40032, 40060].contains(&code) {
                 state.problems.push(format!("{method} {path}: {why}"));
             }
             let body = json!({ "code": code, "message": why }).to_string();
@@ -232,6 +262,186 @@ fn unknown(what: &str) -> Refusal {
 
 fn invalid(why: String) -> Refusal {
     (400, 50035, why)
+}
+
+/// Turns `%20` and the like back into text.
+fn decode(text: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut left = text.bytes();
+    while let Some(byte) = left.next() {
+        if byte == b'%' {
+            let code = [left.next().unwrap(), left.next().unwrap()];
+            let code = std::str::from_utf8(&code).unwrap();
+            bytes.push(u8::from_str_radix(code, 16).unwrap());
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+/// How high someone's highest role is. When two are level, the older one wins.
+fn height(state: &State, roles: &[u64]) -> (u64, std::cmp::Reverse<u64>) {
+    let mine = state.roles.iter().filter(|role| roles.contains(&id(role)));
+    let heights = mine.map(|role| (number(&role["position"]), std::cmp::Reverse(id(role))));
+    heights.max().unwrap_or((0, std::cmp::Reverse(0)))
+}
+
+/// Discord doesn't let the bot act on people or roles at its own height or above.
+fn is_below_bot(state: &State, person: u64) -> Result<(), Refusal> {
+    let bot = height(state, &state.role_ids(BOT));
+    if person != OWNER && height(state, &state.role_ids(person)) < bot {
+        Ok(())
+    } else {
+        Err((403, 50013, "Missing Permissions".into()))
+    }
+}
+
+fn edit_member(state: &mut State, person: u64, body: &Value) -> Result<Value, Refusal> {
+    let mut member = state.members.get(&person).cloned();
+    let member = member.as_mut().ok_or_else(|| unknown("Member"))?;
+    if let Some(channel) = body.get("channel_id") {
+        // Being moved doesn't depend on roles.
+        if !state.voice.contains_key(&person) {
+            return Err((400, 40032, "Target user is not connected to voice.".into()));
+        }
+        state.voice.insert(person, number(channel));
+        state.emit("VOICE_STATE_UPDATE", voice(person, Some(number(channel))));
+        return Ok(member.clone());
+    }
+    is_below_bot(state, person)?;
+    if let Some(wanted) = body["roles"].as_array() {
+        let wanted: Vec<_> = wanted.iter().map(number).collect();
+        let current = state.role_ids(person);
+        let bot = height(state, &state.role_ids(BOT));
+        let changed = wanted.iter().filter(|role| !current.contains(role));
+        for role in changed.chain(current.iter().filter(|role| !wanted.contains(role))) {
+            let known = state.roles.iter().find(|known| id(known) == *role);
+            let known = known.ok_or_else(|| unknown("Role"))?;
+            if height(state, &[*role]) >= bot || known["managed"] == true || *role == SERVER {
+                return Err((403, 50013, format!("can't give or take role {role}")));
+            }
+        }
+    }
+    if let Some(name) = body["nick"].as_str() {
+        if name.chars().count() > 32 {
+            return Err(invalid("the nickname is too long".into()));
+        }
+        // Discord tidies names, and an empty one means none.
+        let name = name.trim();
+        member["nick"] = (!name.is_empty()).then_some(name).into();
+    }
+    for key in ["roles", "communication_disabled_until"] {
+        if let Some(value) = body.get(key) {
+            member[key] = value.clone();
+        }
+    }
+    state.members.insert(person, member.clone());
+    state.tell_member(person);
+    Ok(member.clone())
+}
+
+/// Takes someone out of the server.
+pub fn remove_member(state: &mut State, person: u64) {
+    state.members.remove(&person);
+    state.voice.remove(&person);
+    for members in state.thread_members.values_mut() {
+        members.retain(|member| *member != person);
+    }
+    let event = json!({ "guild_id": SERVER.to_string(), "user": state.user(person) });
+    state.emit("GUILD_MEMBER_REMOVE", event);
+}
+
+pub fn lift_ban(state: &mut State, person: u64) -> Result<Value, Refusal> {
+    let ban = state.bans.remove(&person);
+    ban.ok_or_else(|| (404, 10026, "Unknown Ban".into()))?;
+    let event = json!({ "guild_id": SERVER.to_string(), "user": state.user(person) });
+    state.emit("GUILD_BAN_REMOVE", event);
+    Ok(Value::Null)
+}
+
+pub fn add_channel(state: &mut State, body: &Value) -> Value {
+    let new = state.new_id();
+    let mut channel = json!({
+        "id": new.to_string(), "guild_id": SERVER.to_string(), "type": 0,
+        "permission_overwrites": [], "position": 0, "parent_id": null,
+    });
+    merge(&mut channel, body);
+    state.channels.insert(new, channel.clone());
+    state.emit("CHANNEL_CREATE", channel.clone());
+    channel
+}
+
+pub fn remove_channel(state: &mut State, gone: u64) -> Value {
+    let channel = state.channels.remove(&gone).unwrap();
+    let was_there = |message: &Value| number(&message["channel_id"]) == gone;
+    state.messages.retain(|_, message| !was_there(message));
+    let event = if is_thread(&channel) {
+        "THREAD_DELETE"
+    } else {
+        "CHANNEL_DELETE"
+    };
+    state.emit(event, channel.clone());
+    channel
+}
+
+pub fn add_thread(state: &mut State, parent: u64, owner: u64, body: &Value) -> Value {
+    let new = state.new_id();
+    let now = jiff::Timestamp::now().to_string();
+    let archive_after = body["auto_archive_duration"].as_u64().unwrap_or(1440);
+    let mut thread = json!({
+        "id": new.to_string(), "guild_id": SERVER.to_string(), "type": body["type"],
+        "name": body["name"], "parent_id": parent.to_string(), "owner_id": owner.to_string(),
+        "message_count": 0, "member_count": 1,
+        "thread_metadata": {
+            "archived": false, "auto_archive_duration": archive_after,
+            "archive_timestamp": now, "locked": false,
+        },
+    });
+    if body["type"] == 12 {
+        let invitable = body["invitable"].as_bool().unwrap_or(true);
+        thread["thread_metadata"]["invitable"] = invitable.into();
+    }
+    state.channels.insert(new, thread.clone());
+    state.thread_members.insert(new, vec![owner]);
+    state.emit("THREAD_CREATE", thread.clone());
+    thread
+}
+
+/// Deletes many messages at once.
+fn remove_many(state: &mut State, channel: u64, ids: &[Value]) -> Result<Value, Refusal> {
+    if !(2..=100).contains(&ids.len()) {
+        return Err(invalid(format!(
+            "can't delete {} messages at once",
+            ids.len()
+        )));
+    }
+    let oldest = jiff::Timestamp::now().as_second() - 14 * 24 * 60 * 60;
+    let ids: Vec<_> = ids.iter().map(number).collect();
+    for message in ids.iter().filter_map(|id| state.messages.get(id)) {
+        let sent: jiff::Timestamp = message["timestamp"].as_str().unwrap().parse().unwrap();
+        if sent.as_second() < oldest {
+            return Err((400, 50034, "a message is over 14 days old".into()));
+        }
+    }
+    state.messages.retain(|id, _| !ids.contains(id));
+    let ids: Vec<_> = ids.iter().map(u64::to_string).collect();
+    let event = json!({
+        "ids": ids, "channel_id": channel.to_string(), "guild_id": SERVER.to_string(),
+    });
+    state.emit("MESSAGE_DELETE_BULK", event);
+    Ok(Value::Null)
+}
+
+/// Adds one reaction to a message.
+pub fn react(message: &mut Value, emoji: &str) {
+    if !message["reactions"].is_array() {
+        message["reactions"] = json!([]);
+    }
+    message["reactions"].as_array_mut().unwrap().push(json!({
+        "count": 1, "count_details": { "burst": 0, "normal": 1 }, "me": false,
+        "me_burst": false, "emoji": { "id": null, "name": emoji }, "burst_colors": [],
+    }));
 }
 
 fn handle(
@@ -286,14 +496,14 @@ fn handle(
                 "PATCH" => edit(state, message, &body, files),
                 "DELETE" => remove(state, message),
                 _ => {
+                    state.read.insert(message);
                     let found = state.messages.get(&message).cloned();
                     found.ok_or_else(|| unknown("Message"))
                 }
             }
         }
         ("GET", ["users", _]) => {
-            let found = state.members.get(&at(1));
-            let found = found.map(|member| member["user"].clone());
+            let found = state.users.get(&at(1)).cloned();
             found.ok_or_else(|| unknown("User"))
         }
         ("POST", ["users", "@me", "channels"]) => open_dm(state, number(&body["recipient_id"])),
@@ -301,10 +511,63 @@ fn handle(
             let found = state.members.get(&at(3)).cloned();
             found.ok_or_else(|| unknown("Member"))
         }
+        ("PATCH", ["guilds", _, "members", _]) => edit_member(state, at(3), &body),
+        ("DELETE", ["guilds", _, "members", _]) => {
+            if !state.members.contains_key(&at(3)) {
+                return Err(unknown("Member"));
+            }
+            is_below_bot(state, at(3))?;
+            remove_member(state, at(3));
+            Ok(Value::Null)
+        }
+        ("GET", ["guilds", _, "bans"]) => {
+            let after = query.get("after").copied().unwrap_or(0);
+            let limit = query.get("limit").copied().unwrap_or(1000) as usize;
+            let bans = state.bans.range(after + 1..).take(limit);
+            Ok(bans.map(|(_, ban)| ban.clone()).collect())
+        }
+        ("PUT", ["guilds", _, "bans", _]) => {
+            let person = at(3);
+            if !state.users.contains_key(&person) {
+                return Err(unknown("User"));
+            }
+            let secs = query.get("delete_message_seconds").copied().unwrap_or(0);
+            if secs > 7 * 24 * 60 * 60 {
+                return Err(invalid(format!("can't delete {secs} seconds of messages")));
+            }
+            if state.members.contains_key(&person) {
+                is_below_bot(state, person)?;
+                remove_member(state, person);
+            }
+            if secs > 0 {
+                let is_theirs = |message: &Value| id(&message["author"]) == person;
+                state.messages.retain(|_, message| !is_theirs(message));
+            }
+            let user = state.user(person);
+            state
+                .bans
+                .insert(person, json!({ "reason": null, "user": user }));
+            let event = json!({ "guild_id": SERVER.to_string(), "user": user });
+            state.emit("GUILD_BAN_ADD", event);
+            Ok(Value::Null)
+        }
+        ("DELETE", ["guilds", _, "bans", _]) => lift_ban(state, at(3)),
+        ("POST", ["guilds", _, "roles"]) => {
+            let mut role = json!({
+                "id": state.new_id().to_string(), "name": "new role", "permissions": "0",
+                "position": 1, "color": 0, "colors": { "primary_color": 0 },
+                "hoist": false, "managed": false, "mentionable": false,
+            });
+            merge(&mut role, &body);
+            state.roles.push(role.clone());
+            let event = json!({ "guild_id": SERVER.to_string(), "role": role });
+            state.emit("GUILD_ROLE_CREATE", event);
+            Ok(role)
+        }
         ("GET", ["guilds", _, "roles"]) => Ok(state.roles.clone().into()),
         ("GET", ["guilds", _, "channels"]) => {
             let all = state.channels.values();
-            let all = all.filter(|channel| channel["type"] != 1 && channel["type"] != 12);
+            let all = all.filter(|channel| channel["type"] != 1 && !is_thread(channel));
             Ok(all.cloned().collect())
         }
         ("POST", ["guilds", _, "channels"]) => {
@@ -312,20 +575,25 @@ fn handle(
             if name.is_empty() || name.chars().count() > 100 {
                 return Err(invalid(format!("wrong channel name: {name:?}")));
             }
-            let new = state.new_id();
-            let mut channel = json!({
-                "id": new.to_string(), "guild_id": SERVER.to_string(), "type": 0,
-                "permission_overwrites": [], "position": 0, "parent_id": null,
-            });
-            merge(&mut channel, &body);
-            state.channels.insert(new, channel.clone());
-            state.emit("CHANNEL_CREATE", channel.clone());
-            Ok(channel)
+            Ok(add_channel(state, &body))
         }
         ("GET", ["channels", _]) => Ok(state.channels[&at(1)].clone()),
         ("PATCH", ["channels", _]) => {
             let mut channel = state.channels[&at(1)].clone();
-            let is_thread = channel["type"] == 12;
+            let is_thread = is_thread(&channel);
+            let is_renamed = ["name", "topic"]
+                .iter()
+                .any(|key| body.get(key).is_some_and(|new| *new != channel[key]));
+            if is_renamed {
+                let count = state.renames.entry(at(1)).or_default();
+                *count += 1;
+                if *count > 2 {
+                    return Err((429, 0, "over 2 name or topic changes".into()));
+                }
+            }
+            if number(&body["rate_limit_per_user"]) > 21600 {
+                return Err(invalid("slowmode can be 6 hours at most".into()));
+            }
             if is_thread {
                 merge(&mut channel["thread_metadata"], &only(&body, true));
             }
@@ -339,18 +607,7 @@ fn handle(
             state.emit(event, channel.clone());
             Ok(channel)
         }
-        ("DELETE", ["channels", _]) => {
-            let channel = state.channels.remove(&at(1)).unwrap();
-            let gone = |message: &Value| number(&message["channel_id"]) == at(1);
-            state.messages.retain(|_, message| !gone(message));
-            let event = if channel["type"] == 12 {
-                "THREAD_DELETE"
-            } else {
-                "CHANNEL_DELETE"
-            };
-            state.emit(event, channel.clone());
-            Ok(channel)
-        }
+        ("DELETE", ["channels", _]) => Ok(remove_channel(state, at(1))),
         ("PUT", ["channels", _, "permissions", target]) => {
             let mut rule = body;
             rule["id"] = (*target).into();
@@ -362,23 +619,7 @@ fn handle(
             state.emit("CHANNEL_UPDATE", channel);
             Ok(Value::Null)
         }
-        ("POST", ["channels", _, "threads"]) => {
-            let new = state.new_id();
-            let now = jiff::Timestamp::now().to_string();
-            let thread = json!({
-                "id": new.to_string(), "guild_id": SERVER.to_string(), "type": body["type"],
-                "name": body["name"], "parent_id": at(1).to_string(), "owner_id": BOT.to_string(),
-                "message_count": 0, "member_count": 1,
-                "thread_metadata": {
-                    "archived": false, "auto_archive_duration": body["auto_archive_duration"],
-                    "archive_timestamp": now, "locked": false, "invitable": body["invitable"],
-                },
-            });
-            state.channels.insert(new, thread.clone());
-            state.thread_members.insert(new, vec![BOT]);
-            state.emit("THREAD_CREATE", thread.clone());
-            Ok(thread)
-        }
+        ("POST", ["channels", _, "threads"]) => Ok(add_thread(state, at(1), BOT, &body)),
         ("PUT", ["channels", _, "thread-members", _]) => {
             state.thread_members.entry(at(1)).or_default().push(at(3));
             Ok(Value::Null)
@@ -390,15 +631,33 @@ fn handle(
         }
         ("GET", ["channels", _, "messages"]) => {
             let before = query.get("before").copied().unwrap_or(u64::MAX);
+            let after = query.get("after").copied();
             let limit = query.get("limit").copied().unwrap_or(50) as usize;
-            let all = state.messages.range(..before).rev();
+            let all = state.messages.range(after.map_or(0, |id| id + 1)..before);
             let all = all.filter(|(id, message)| {
                 number(&message["channel_id"]) == at(1) && !state.private.contains_key(id)
             });
-            Ok(all
-                .map(|(_, message)| message.clone())
-                .take(limit)
-                .collect())
+            let all = all.map(|(_, message)| message.clone());
+            // With `after` it's the oldest ones that count. The newest always come first.
+            let mut found: Vec<_> = match after {
+                Some(_) => all.take(limit).collect(),
+                None => all.rev().take(limit).collect(),
+            };
+            found.sort_by_key(|message| std::cmp::Reverse(id(message)));
+            Ok(found.into())
+        }
+        ("POST", ["channels", _, "messages", "bulk-delete"]) => {
+            remove_many(state, at(1), body["messages"].as_array().unwrap())
+        }
+        ("PUT", ["channels", _, "messages", _, "reactions", emoji, "@me"]) => {
+            let message = state.messages.get_mut(&at(3));
+            react(message.ok_or_else(|| unknown("Message"))?, &decode(emoji));
+            Ok(Value::Null)
+        }
+        ("DELETE", ["channels", _, "messages", _, "reactions"]) => {
+            let message = state.messages.get_mut(&at(3));
+            message.ok_or_else(|| unknown("Message"))?["reactions"] = json!([]);
+            Ok(Value::Null)
         }
         ("POST", ["channels", _, "messages"]) => {
             rules::message(&body).map_err(invalid)?;
@@ -419,9 +678,14 @@ fn handle(
                 _ => Ok(found),
             }
         }
-        ("PUT", ["channels", _, "pins", _]) => {
+        ("GET", ["channels", _, "pins"]) => {
+            let all = state.messages.values().rev();
+            let pins = all.filter(|m| number(&m["channel_id"]) == at(1) && m["pinned"] == true);
+            Ok(pins.cloned().collect())
+        }
+        ("PUT" | "DELETE", ["channels", _, "pins", _]) => {
             let message = state.messages.get_mut(&at(3));
-            message.ok_or_else(|| unknown("Message"))?["pinned"] = true.into();
+            message.ok_or_else(|| unknown("Message"))?["pinned"] = (method == "PUT").into();
             Ok(Value::Null)
         }
         _ => Err((
@@ -459,10 +723,10 @@ fn open_dm(state: &mut State, person: u64) -> Result<Value, Refusal> {
 }
 
 /// Saves uploads, and returns the attachments of a message.
-fn upload(state: &mut State, files: Files) -> Vec<Value> {
+pub fn upload(state: &mut State, files: Files) -> Vec<Value> {
     let files = files.into_iter().map(|(name, bytes)| {
         let id = state.new_id();
-        let url = format!("https://cdn.test/{id}/{name}");
+        let url = format!("{}/uploads/{id}/{name}", state.url);
         let file = json!({
             "id": id.to_string(), "filename": name, "size": bytes.len(),
             "url": url, "proxy_url": url,
@@ -496,7 +760,7 @@ fn build(state: &mut State, channel: u64, author: u64, body: &Value, files: File
     let roles: Vec<_> = roles.iter().map(u64::to_string).collect();
     let attachments = upload(state, files);
     let list = |key: &str| body.get(key).filter(|v| v.is_array()).cloned();
-    json!({
+    let mut message = json!({
         "id": state.new_id().to_string(),
         "channel_id": channel.to_string(),
         "author": state.user(author),
@@ -513,7 +777,22 @@ fn build(state: &mut State, channel: u64, author: u64, body: &Value, files: File
         "flags": body["flags"].as_u64().unwrap_or(0),
         "pinned": false,
         "type": 0,
-    })
+    });
+    if body["poll"].is_object() {
+        let mut poll = body["poll"].clone();
+        for (index, answer) in poll["answers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            answer["answer_id"] = (index + 1).into();
+        }
+        poll["layout_type"] = 1.into();
+        poll["expiry"] = Value::Null;
+        message["poll"] = poll;
+    }
+    message
 }
 
 /// Adds a message to a channel.
@@ -531,7 +810,7 @@ pub fn post(state: &mut State, channel: u64, author: u64, body: &Value, files: F
     message
 }
 
-fn edit(state: &mut State, message: u64, body: &Value, files: Files) -> Result<Value, Refusal> {
+pub fn edit(state: &mut State, message: u64, body: &Value, files: Files) -> Result<Value, Refusal> {
     rules::message(body).map_err(invalid)?;
     let mut new = state.messages.get(&message).cloned();
     let new = new.as_mut().ok_or_else(|| unknown("Message"))?;
@@ -560,7 +839,7 @@ fn edit(state: &mut State, message: u64, body: &Value, files: Files) -> Result<V
     Ok(new.clone())
 }
 
-fn remove(state: &mut State, message: u64) -> Result<Value, Refusal> {
+pub fn remove(state: &mut State, message: u64) -> Result<Value, Refusal> {
     let gone = state.messages.remove(&message);
     let gone = gone.ok_or_else(|| unknown("Message"))?;
     let event = json!({
@@ -584,7 +863,7 @@ fn respond(state: &mut State, token: &str, body: Value, files: Files) -> Result<
     let is_form = interaction.is_form;
     let kind = number(&body["type"]);
     let data = &body["data"];
-    if source.is_none() && matches!(kind, 6 | 7) {
+    if source.is_none() && (kind == 7 || (kind == 6 && !is_form)) {
         return Err(invalid("there's no message to update".into()));
     }
     let (original, shown) = match kind {
@@ -614,7 +893,9 @@ fn respond(state: &mut State, token: &str, body: Value, files: Files) -> Result<
         }
         _ => return Err(invalid(format!("wrong answer type {kind}"))),
     };
+    let is_private = number(&data["flags"]) & PRIVATE != 0;
     let interaction = state.interactions.get_mut(token).unwrap();
+    interaction.is_private = is_private;
     interaction.answered = Some(kind);
     interaction.original = original;
     interaction.shown = shown;
@@ -638,6 +919,7 @@ fn follow_up(state: &mut State, token: &str, body: &Value, files: Files) -> Resu
     let interaction = interaction.ok_or_else(|| unknown("Webhook"))?;
     let (user, channel) = (interaction.user, interaction.channel);
     let is_promised = interaction.answered == Some(5) && interaction.original.is_none();
+    let is_private = interaction.is_private;
     if interaction.answered.is_none() {
         return Err(unknown("Webhook"));
     }
@@ -648,14 +930,17 @@ fn follow_up(state: &mut State, token: &str, body: &Value, files: Files) -> Resu
     rules::not_empty(body, files.len()).map_err(invalid)?;
     let mut body = body.clone();
     if is_promised {
-        // Every promise the bot makes is private.
-        body["flags"] = PRIVATE.into();
+        // Who sees it was settled when it was promised.
+        body["flags"] = if is_private { PRIVATE } else { 0 }.into();
     }
     let message = reply(state, user, channel, &body, files);
     if is_promised {
         let interaction = state.interactions.get_mut(token).unwrap();
         interaction.original = Some(id(&message));
         interaction.shown = Some(message.clone());
+    } else {
+        // The answer has the whole message, so the bot doesn't need to read it back.
+        state.read.insert(id(&message));
     }
     Ok(message)
 }
